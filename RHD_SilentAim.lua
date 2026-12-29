@@ -92,6 +92,10 @@ local DEFAULTS = {
     AutoSprint = false, -- taps the game's own mobile Sprint button while you move; needs getconnections or firesignal
     ForceAuto = false, -- hold Fire and semi/burst/bolt/pump guns keep firing at the gun's own cycle speed, see the force auto section
     Legit = true, -- humanized aim: hit chance, random hitbox offsets, head/body mix, reaction time, speed-capped pull, see the LEGIT block
+    LegitHit = 0.78, -- centre of the per-target hit chance (rolled within +-0.08 of it)
+    LegitGate = 7, -- degrees: silent aim only corrects a shot when the crosshair is already this close to the target point
+    LegitTurn = 480, -- degrees per second: hard cap on the camera pull speed
+    LegitReact = 185, -- milliseconds: reaction time on a new target (rolled within +-20% of it)
     Aimbot = false, -- camera aimbot, independent of silent aim
     AimStrength = 0.35, -- fraction of the remaining angle closed per frame at 60 fps (1.0 = hard lock), uncalibrated
     AimPart = "Head",
@@ -102,20 +106,18 @@ local DEFAULTS = {
 -- ===== legit aim tuning (all values are uncalibrated starting points, not measured on this game) =====
 -- Applies only while Cfg.Legit is on. Ranges are { min, max }, rolled fresh each time they are used.
 local LEGIT = {
-    HitChance = { 0.55, 0.75 },      -- per target: share of shots that get redirected, the rest fly where you aimed
-    OffsetFrac = 0.32,               -- redirect point is random inside +-this fraction of the part size (stays inside the hitbox)
-    RedirectMaxDeg = 5,              -- silent aim only redirects a shot already aimed this close (degrees) to the point
-    HeadShare = { Head = 0.6, Torso = 0.08, Closest = 0.3 }, -- per shot chance of a head hit, by the Aim part setting
-    THHeadShare = 0.85,              -- T/H while it is in its head phase
-    THTorsoShare = 0.06,             -- T/H while it is in its torso phase
-    ReactTime = { 0.12, 0.28 },      -- seconds after a new target enters the FOV before anything acts on it
-    SwitchDelay = { 0.25, 0.45 },    -- seconds a different target must stay the best one before the lock moves to it
-    LoseGrace = 0.2,                 -- seconds a blocked or out-of-FOV target is held before the lock is dropped
-    MaxTurnDegPerSec = 280,          -- hard cap on camera turn speed
-    DriftEvery = { 0.4, 1.0 },       -- seconds between new drift goals for the camera aim point
-    DriftFrac = 0.35,                -- drift goal is random inside +-this fraction of the part size
-    DriftRate = 2.5,                 -- how fast the aim point follows its goal (per second)
-    NoiseDeg = 0.1,                  -- amplitude of the smooth wobble on the camera aim, degrees
+    -- "pro" profile: faster and tighter than a casual player, still far from a perfect lock
+    -- hit chance, gate, turn cap and reaction time are menu settings now: Cfg.LegitHit / LegitGate / LegitTurn / LegitReact
+    OffsetFrac = 0.24,               -- redirect point is random inside +-this fraction of the part size (stays inside the hitbox)
+    HeadShare = { Head = 0.72, Torso = 0.1, Closest = 0.35 }, -- per shot chance of a head hit, by the Aim part setting
+    THHeadShare = 0.9,               -- T/H while it is in its head phase
+    THTorsoShare = 0.07,             -- T/H while it is in its torso phase
+    SwitchDelay = { 0.18, 0.32 },    -- seconds a different target must stay the best one before the lock moves to it
+    LoseGrace = 0.25,                -- seconds a blocked or out-of-FOV target is held before the lock is dropped
+    DriftEvery = { 0.3, 0.8 },       -- seconds between new drift goals for the camera aim point
+    DriftFrac = 0.22,                -- drift goal is random inside +-this fraction of the part size
+    DriftRate = 3.5,                 -- how fast the aim point follows its goal (per second)
+    NoiseDeg = 0.05,                 -- amplitude of the smooth wobble on the camera aim, degrees
 }
 local legit_rng = Random.new()
 
@@ -123,6 +125,15 @@ local legit_rng = Random.new()
 local genv = getgenv and getgenv() or _G
 local function warn_msg(text)
     warn("[RHD-SA] " .. text)
+end
+
+-- getgenv().RHD_SA_DEBUG = true prints why silent aim / the aimbot did or did not act, once per change of reason
+local legit_last_dbg = {}
+local function legit_dbg(key, msg)
+    if genv.RHD_SA_DEBUG and legit_last_dbg[key] ~= msg then
+        legit_last_dbg[key] = msg
+        print("[RHD-SA] " .. key .. ": " .. msg)
+    end
 end
 
 if genv.RHD_SA and type(genv.RHD_SA.unload) == "function" then
@@ -173,6 +184,10 @@ local function load_config()
     end
     Cfg.FovRadius = math.clamp(Cfg.FovRadius, 20, 600)
     Cfg.AimStrength = math.clamp(Cfg.AimStrength, 0.05, 1)
+    Cfg.LegitHit = math.clamp(Cfg.LegitHit, 0.2, 1)
+    Cfg.LegitGate = math.clamp(Cfg.LegitGate, 1, 30)
+    Cfg.LegitTurn = math.clamp(Cfg.LegitTurn, 60, 1500)
+    Cfg.LegitReact = math.clamp(Cfg.LegitReact, 0, 600)
 end
 
 local save_token = 0
@@ -363,8 +378,8 @@ end
 local function new_engagement(char, now)
     return {
         char = char,
-        ready_at = now + legit_rng:NextNumber(LEGIT.ReactTime[1], LEGIT.ReactTime[2]),
-        hit_chance = legit_rng:NextNumber(LEGIT.HitChance[1], LEGIT.HitChance[2]),
+        ready_at = now + legit_rng:NextNumber(Cfg.LegitReact * 0.0008, Cfg.LegitReact * 0.0012),
+        hit_chance = legit_rng:NextNumber(math.max(0.05, Cfg.LegitHit - 0.08), math.min(1, Cfg.LegitHit + 0.08)),
         pending = nil, pending_at = 0, lost_at = nil,
         seed = legit_rng:NextNumber(1, 1000) + 0.37,
         drift = Vector3.zero, drift_goal = Vector3.zero, next_drift = 0,
@@ -552,6 +567,7 @@ local function on_raycast(origin, direction, params)
 
     local target = Current
     if not target or os.clock() - target.t > 0.25 then
+        legit_dbg("silent", "no target (nobody in the FOV ring with a clear line)")
         return nil
     end
     if not target.part.Parent or not target.char.Parent then
@@ -563,6 +579,7 @@ local function on_raycast(origin, direction, params)
     if Cfg.Legit and target.eng then
         local eng = target.eng
         if os.clock() < eng.ready_at then
+            legit_dbg("silent", "skipped, reaction time")
             return nil -- reaction time: this target only just showed up
         end
         local aim_part = legit_shot_part(target)
@@ -571,17 +588,27 @@ local function on_raycast(origin, direction, params)
         if to_point.Magnitude < 0.5 then
             return nil
         end
-        -- only a shot that was already aimed close gets corrected
-        local cos_angle = math.clamp(direction.Unit:Dot(to_point.Unit), -1, 1)
-        if math.deg(math.acos(cos_angle)) > LEGIT.RedirectMaxDeg then
+        -- only a shot with the crosshair already close to the point gets corrected (measured from the camera, so
+        -- the muzzle/head offset and weapon spread don't count against it)
+        local cam = workspace.CurrentCamera
+        local to_cam = aim_point - cam.CFrame.Position
+        if to_cam.Magnitude < 0.5 then
+            return nil
+        end
+        local angle = math.deg(math.acos(math.clamp(cam.CFrame.LookVector:Dot(to_cam.Unit), -1, 1)))
+        if angle > Cfg.LegitGate then
+            legit_dbg("silent", string.format("skipped, crosshair %.1f deg off, gate is %d", angle, Cfg.LegitGate))
             return nil
         end
         if legit_rng:NextNumber() > eng.hit_chance then
+            legit_dbg("silent", "skipped, hit chance roll failed (this shot flies where you aimed)")
             return nil -- this one flies where you aimed
         end
         if Cfg.WallCheck and not line_clear(origin, aim_point, target.char, Cfg.Penetrate) then
+            legit_dbg("silent", "skipped, no clear line to the point")
             return nil
         end
+        legit_dbg("silent", string.format("redirected to %s, crosshair %.1f deg off", aim_part.Name, angle))
         return to_point.Unit * length
     end
     local aim = target.part.Position
@@ -775,6 +802,30 @@ local btn_kill = row_button(5, "", left_col)
 -- FOV row = 6, Pull row = 7 (both in left_col)
 local btn_legit = row_button(8, "", left_col)
 
+-- small "- value +" row for the legit settings
+local function step_row(order)
+    local row = new("Frame", { LayoutOrder = order, Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1 }, left_col)
+    local minus = new("TextButton", {
+        Size = UDim2.new(0.24, 0, 1, 0), BackgroundColor3 = COLOR_ROW, Text = "-",
+        TextColor3 = Color3.new(1, 1, 1), TextSize = 16, Font = Enum.Font.GothamBold,
+    }, row)
+    local label = new("TextLabel", {
+        Position = UDim2.fromScale(0.26, 0), Size = UDim2.new(0.48, 0, 1, 0), BackgroundTransparency = 1,
+        Text = "", TextColor3 = Color3.new(1, 1, 1), TextSize = 12, Font = Enum.Font.GothamMedium,
+    }, row)
+    local plus = new("TextButton", {
+        Position = UDim2.fromScale(0.76, 0), Size = UDim2.new(0.24, 0, 1, 0), BackgroundColor3 = COLOR_ROW, Text = "+",
+        TextColor3 = Color3.new(1, 1, 1), TextSize = 16, Font = Enum.Font.GothamBold,
+    }, row)
+    new("UICorner", { CornerRadius = UDim.new(0, 6) }, minus)
+    new("UICorner", { CornerRadius = UDim.new(0, 6) }, plus)
+    return label, minus, plus
+end
+local hit_label, hit_minus, hit_plus = step_row(9)
+local gate_label, gate_minus, gate_plus = step_row(10)
+local turn_label, turn_minus, turn_plus = step_row(11)
+local react_label, react_minus, react_plus = step_row(12)
+
 local btn_chams = row_button(1, "", right_col)
 local btn_names = row_button(2, "", right_col)
 local btn_show = row_button(3, "", right_col)
@@ -845,6 +896,10 @@ local function refresh_ui()
     btn_enabled.Text = "Silent aim: " .. on_off(Cfg.Enabled)
     btn_aimbot.Text = "Aimbot: " .. on_off(Cfg.Aimbot)
     btn_legit.Text = "Legit aim: " .. on_off(Cfg.Legit)
+    hit_label.Text = string.format("Hit %d%%", math.floor(Cfg.LegitHit * 100 + 0.5))
+    gate_label.Text = string.format("Gate %d\u{00B0}", math.floor(Cfg.LegitGate + 0.5))
+    turn_label.Text = string.format("Turn %d", math.floor(Cfg.LegitTurn + 0.5))
+    react_label.Text = string.format("React %d", math.floor(Cfg.LegitReact + 0.5))
     btn_chams.Text = "Chams: " .. on_off(Cfg.Chams)
     btn_names.Text = "Names: " .. on_off(Cfg.Names)
     btn_team.Text = "Team check: " .. on_off(Cfg.TeamCheck)
@@ -928,6 +983,15 @@ connect(btn_kill.Activated, function() Cfg.KillCheck = not Cfg.KillCheck; change
 connect(btn_enabled.Activated, function() Cfg.Enabled = not Cfg.Enabled; changed() end)
 connect(btn_aimbot.Activated, function() Cfg.Aimbot = not Cfg.Aimbot; changed() end)
 connect(btn_legit.Activated, function() Cfg.Legit = not Cfg.Legit; Engaged = nil; changed() end)
+-- legit settings: hit chance +-5%, gate +-1 degree, turn cap +-40 deg/s, reaction +-20 ms (existing targets keep their roll)
+connect(hit_minus.Activated, function() Cfg.LegitHit = math.clamp(math.floor(Cfg.LegitHit * 20 + 0.5) / 20 - 0.05, 0.2, 1); changed() end)
+connect(hit_plus.Activated, function() Cfg.LegitHit = math.clamp(math.floor(Cfg.LegitHit * 20 + 0.5) / 20 + 0.05, 0.2, 1); changed() end)
+connect(gate_minus.Activated, function() Cfg.LegitGate = math.clamp(math.floor(Cfg.LegitGate + 0.5) - 1, 1, 30); changed() end)
+connect(gate_plus.Activated, function() Cfg.LegitGate = math.clamp(math.floor(Cfg.LegitGate + 0.5) + 1, 1, 30); changed() end)
+connect(turn_minus.Activated, function() Cfg.LegitTurn = math.clamp(math.floor(Cfg.LegitTurn / 40 + 0.5) * 40 - 40, 60, 1500); changed() end)
+connect(turn_plus.Activated, function() Cfg.LegitTurn = math.clamp(math.floor(Cfg.LegitTurn / 40 + 0.5) * 40 + 40, 60, 1500); changed() end)
+connect(react_minus.Activated, function() Cfg.LegitReact = math.clamp(math.floor(Cfg.LegitReact / 20 + 0.5) * 20 - 20, 0, 600); changed() end)
+connect(react_plus.Activated, function() Cfg.LegitReact = math.clamp(math.floor(Cfg.LegitReact / 20 + 0.5) * 20 + 20, 0, 600); changed() end)
 connect(btn_chams.Activated, function() Cfg.Chams = not Cfg.Chams; changed() end)
 connect(btn_names.Activated, function() Cfg.Names = not Cfg.Names; changed() end)
 connect(btn_show.Activated, function() Cfg.ShowFov = not Cfg.ShowFov; changed() end)
@@ -1255,7 +1319,12 @@ local function mobile_button_on(controls, name)
     return btn ~= nil and btn:IsA("GuiObject") and btn.Visible and btn.BackgroundTransparency < 0.3
 end
 
+local fire_hold_probe = nil -- set in the force auto section: the game's own FireHold, the most direct "Fire is down" signal
+
 local function fire_or_aim_held()
+    if fire_hold_probe and fire_hold_probe() then
+        return true
+    end
     local player_gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local controls = player_gui and player_gui:FindFirstChild("MobileControls")
     if controls and controls:IsA("ScreenGui") and controls.Enabled then
@@ -1300,6 +1369,7 @@ local function aimbot_step(dt)
     end
     local target = Current
     if not target or os.clock() - target.t > AIM_STALE then
+        legit_dbg("pull", "no target (nobody in the FOV ring with a clear line)")
         return false
     end
     local part, char = target.part, target.char
@@ -1317,8 +1387,16 @@ local function aimbot_step(dt)
     dt = math.clamp(dt, 0, 0.1)
     local legit = Cfg.Legit and target.eng ~= nil
     local now = os.clock()
-    if legit and (now < target.eng.ready_at or not fire_or_aim_held()) then
-        return false
+    if legit then
+        if now < target.eng.ready_at then
+            legit_dbg("pull", "waiting, reaction time")
+            return false
+        end
+        if not fire_or_aim_held() then
+            legit_dbg("pull", "idle, no Fire or Aim input detected")
+            return false
+        end
+        legit_dbg("pull", "pulling")
     end
     local aim = legit and legit_aim_point(target.eng, part, cf, dt, now) or part.Position
     local to_aim = aim - cf.Position
@@ -1336,7 +1414,7 @@ local function aimbot_step(dt)
     if err_deg < 0.02 then
         return true
     end
-    local step_deg = math.min(err_deg * alpha, LEGIT.MaxTurnDegPerSec * dt)
+    local step_deg = math.min(err_deg * alpha, Cfg.LegitTurn * dt)
     cam.CFrame = cf:Lerp(CFrame.lookAt(cf.Position, aim), math.clamp(step_deg / err_deg, 0, 1))
     return true
 end
@@ -1836,6 +1914,22 @@ end
 connect(RunService.Heartbeat, function()
     pcall(force_auto_step)
 end)
+
+-- lets the legit aimbot ask the game itself whether a Fire input is down (mobile, mouse or gamepad alike)
+fire_hold_probe = function()
+    if type(genv.getsenv) ~= "function" then
+        return false
+    end
+    local ok, result = pcall(function()
+        local env = force_auto_env()
+        local hold = env and env.FireHold
+        if type(hold) ~= "table" or type(hold.Down) ~= "function" or not hold.Input then
+            return false
+        end
+        return hold.Down(hold.Input) == true
+    end)
+    return ok and result == true
+end
 
 -- ===== main loop and teardown =====
 local unloaded = false
