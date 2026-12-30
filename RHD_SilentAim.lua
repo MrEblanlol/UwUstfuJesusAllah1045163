@@ -101,6 +101,9 @@ local DEFAULTS = {
     AimPart = "Head",
     ButtonX = -1,
     ButtonY = -1,
+    PanelSet = false, -- true once the menu was placed by dragging its top bar, false = it follows the SA button
+    PanelX = 0, -- screen position of the menu's top-left while PanelSet is true
+    PanelY = 0,
 }
 
 -- ===== legit aim tuning (all values are uncalibrated starting points, not measured on this game) =====
@@ -739,7 +742,7 @@ new("UICorner", { CornerRadius = UDim.new(1, 0) }, toggle_btn)
 new("UIStroke", { Thickness = 1.5, Color = Color3.fromRGB(15, 15, 20), Transparency = 0.2 }, toggle_btn)
 
 local PANEL_WIDTH = 312 -- two columns of equal width
-local PANEL_MAX_HEIGHT = 280 -- the menu scrolls past this, so it fits a landscape phone
+local PANEL_MAX_HEIGHT = 360 -- upper limit; layout_panel lowers it to what the screen can hold, the menu scrolls past it
 local panel = new("ScrollingFrame", {
     Visible = false,
     BackgroundColor3 = COLOR_PANEL,
@@ -752,7 +755,7 @@ local panel = new("ScrollingFrame", {
     ScrollingDirection = Enum.ScrollingDirection.Y,
     ScrollBarThickness = 3,
 }, holder)
-new("UISizeConstraint", { MaxSize = Vector2.new(PANEL_WIDTH, PANEL_MAX_HEIGHT) }, panel)
+local panel_limit = new("UISizeConstraint", { MaxSize = Vector2.new(PANEL_WIDTH, PANEL_MAX_HEIGHT) }, panel)
 new("UICorner", { CornerRadius = UDim.new(0, 8) }, panel)
 new("UIPadding", {
     PaddingTop = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5),
@@ -764,6 +767,21 @@ new("UIListLayout", {
     SortOrder = Enum.SortOrder.LayoutOrder,
     VerticalAlignment = Enum.VerticalAlignment.Top,
 }, panel)
+
+-- drag bar above the menu: drag it to move the whole menu (the panel itself scrolls, so it can't be the handle)
+local HANDLE_H = 20
+local panel_handle = new("TextButton", {
+    Visible = false,
+    Size = UDim2.fromOffset(PANEL_WIDTH, HANDLE_H),
+    BackgroundColor3 = Color3.fromRGB(58, 58, 72),
+    BackgroundTransparency = 0.05,
+    AutoButtonColor = false,
+    Text = "::::  drag to move  ::::",
+    TextColor3 = Color3.fromRGB(200, 200, 212),
+    TextSize = 11,
+    Font = Enum.Font.GothamMedium,
+}, holder)
+new("UICorner", { CornerRadius = UDim.new(0, 6) }, panel_handle)
 
 -- left column: aiming. right column: visuals and utilities
 local function make_column(order)
@@ -1068,21 +1086,47 @@ local function place_holder(x, y)
     holder.Position = UDim2.fromOffset(cx, cy)
 end
 
+-- keeps the whole menu on screen: the height is capped to the viewport (the menu scrolls inside it), it opens below
+-- the SA button when that fits, otherwise above, otherwise it is pushed to fit; sideways it is pulled back inside too
+local SCREEN_MARGIN = 8
+local HANDLE_KEEP = 60 -- px of the drag bar that always stay on screen when the menu is dragged by hand
 local function layout_panel()
     local cam = workspace.CurrentCamera
     local viewport = cam and cam.ViewportSize or Vector2.new(800, 400)
+    local max_h = math.clamp(viewport.Y - SCREEN_MARGIN * 2 - HANDLE_H, 100, PANEL_MAX_HEIGHT)
+    local width = math.min(PANEL_WIDTH, viewport.X - SCREEN_MARGIN * 2)
+    panel_limit.MaxSize = Vector2.new(width, max_h)
+    local height = panel.AbsoluteSize.Y > 0 and math.min(panel.AbsoluteSize.Y, max_h) or max_h
+    local block = height + HANDLE_H -- drag bar + panel
     local abs = holder.AbsolutePosition
-    local x_off = 0
-    if abs.X + PANEL_WIDTH > viewport.X then
-        x_off = BUTTON_SIZE - PANEL_WIDTH
-    end
-    if abs.Y > viewport.Y * 0.5 then
-        panel.AnchorPoint = Vector2.new(0, 1)
-        panel.Position = UDim2.fromOffset(x_off, -4)
+
+    local left, top
+    if Cfg.PanelSet then
+        left, top = Cfg.PanelX, Cfg.PanelY -- placed by dragging the bar
     else
-        panel.AnchorPoint = Vector2.new(0, 0)
-        panel.Position = UDim2.fromOffset(x_off, BUTTON_SIZE + 4)
+        left = abs.X
+        if left + width > viewport.X - SCREEN_MARGIN then
+            left = abs.X + BUTTON_SIZE - width
+        end
+        top = abs.Y + BUTTON_SIZE + 4
+        if top + block > viewport.Y - SCREEN_MARGIN then
+            top = abs.Y - 4 - block
+        end
     end
+    if Cfg.PanelSet then
+        -- placed by hand: any direction, even partly off screen, as long as HANDLE_KEEP pixels of the bar stay reachable
+        left = math.clamp(left, HANDLE_KEEP - width, viewport.X - HANDLE_KEEP)
+        top = math.clamp(top, 0, viewport.Y - HANDLE_H - 12)
+        Cfg.PanelX, Cfg.PanelY = left, top
+    else
+        left = math.clamp(left, SCREEN_MARGIN, math.max(SCREEN_MARGIN, viewport.X - width - SCREEN_MARGIN))
+        top = math.clamp(top, SCREEN_MARGIN, math.max(SCREEN_MARGIN, viewport.Y - block - SCREEN_MARGIN))
+    end
+
+    panel_handle.Size = UDim2.fromOffset(width, HANDLE_H)
+    panel_handle.Position = UDim2.fromOffset(left - abs.X, top - abs.Y)
+    panel.AnchorPoint = Vector2.new(0, 0)
+    panel.Position = UDim2.fromOffset(left - abs.X, top - abs.Y + HANDLE_H)
 end
 
 local function set_panel(visible)
@@ -1090,6 +1134,14 @@ local function set_panel(visible)
         layout_panel()
     end
     panel.Visible = visible
+    if visible then
+        -- the real content height is only known after the first layout pass, so place it once more
+        task.defer(function()
+            if panel.Visible then
+                layout_panel()
+            end
+        end)
+    end
 end
 
 do
@@ -1145,10 +1197,51 @@ connect(UserInputService.InputEnded, function(input)
     if moved then
         Cfg.ButtonX = holder.AbsolutePosition.X
         Cfg.ButtonY = holder.AbsolutePosition.Y
+        Cfg.PanelSet = false -- moving the SA button makes the menu follow it again
         save_config()
     else
         set_panel(not panel.Visible)
     end
+end)
+
+-- the bar follows the panel's visibility, whoever hides the panel
+connect(panel:GetPropertyChangedSignal("Visible"), function()
+    panel_handle.Visible = panel.Visible
+end)
+
+-- drag the bar to move the whole menu; the spot is saved
+local pdrag = { input = nil, start = Vector2.zero, origin = Vector2.zero }
+connect(panel_handle.InputBegan, function(input)
+    if pdrag.input or not is_pointer(input) then
+        return
+    end
+    pdrag.input = input
+    pdrag.start = Vector2.new(input.Position.X, input.Position.Y)
+    pdrag.origin = Vector2.new(panel_handle.AbsolutePosition.X, panel_handle.AbsolutePosition.Y)
+end)
+
+connect(UserInputService.InputChanged, function(input)
+    local active = pdrag.input
+    if not active then
+        return
+    end
+    local tracks = input == active
+        or (input.UserInputType == Enum.UserInputType.MouseMovement and active.UserInputType == Enum.UserInputType.MouseButton1)
+    if not tracks then
+        return
+    end
+    local delta = Vector2.new(input.Position.X, input.Position.Y) - pdrag.start
+    Cfg.PanelSet = true
+    Cfg.PanelX, Cfg.PanelY = pdrag.origin.X + delta.X, pdrag.origin.Y + delta.Y
+    layout_panel() -- keeps the bar reachable and writes the clamped spot back
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if input ~= pdrag.input then
+        return
+    end
+    pdrag.input = nil
+    save_config()
 end)
 
 -- ===== chams: team color, red while nothing blocks the view =====
