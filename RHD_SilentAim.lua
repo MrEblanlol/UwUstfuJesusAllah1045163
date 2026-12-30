@@ -684,6 +684,20 @@ local gui = new("ScreenGui", {
     DisplayOrder = 999,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, ui_parent)
+-- on phones with a notch or rounded corners the default safe-area inset shifts the whole UI, so the menu could not reach the real top edge
+pcall(function()
+    gui.ScreenInsets = Enum.ScreenInsets.None
+end)
+
+-- usable UI size: the ScreenGui's own size once it has one (it matches what the clamps below are measured in), else the camera viewport
+local function ui_size()
+    local size = gui.AbsoluteSize
+    if size.X > 0 and size.Y > 0 then
+        return size
+    end
+    local cam = workspace.CurrentCamera
+    return cam and cam.ViewportSize or Vector2.new(800, 400)
+end
 
 local fov_ring = new("Frame", {
     AnchorPoint = Vector2.new(0.5, 0.5),
@@ -1076,8 +1090,7 @@ connect(btn_str_minus.Activated, function() Cfg.AimStrength = math.clamp(math.fl
 connect(btn_str_plus.Activated, function() Cfg.AimStrength = math.clamp(math.floor(Cfg.AimStrength * 20 + 0.5) / 20 + 0.05, 0.05, 1); changed() end)
 
 local function clamp_holder(x, y)
-    local cam = workspace.CurrentCamera
-    local viewport = cam and cam.ViewportSize or Vector2.new(800, 400)
+    local viewport = ui_size()
     return math.clamp(x, 0, math.max(0, viewport.X - BUTTON_SIZE)), math.clamp(y, 0, math.max(0, viewport.Y - BUTTON_SIZE))
 end
 
@@ -1091,8 +1104,7 @@ end
 local SCREEN_MARGIN = 8
 local HANDLE_KEEP = 60 -- px of the drag bar that always stay on screen when the menu is dragged by hand
 local function layout_panel()
-    local cam = workspace.CurrentCamera
-    local viewport = cam and cam.ViewportSize or Vector2.new(800, 400)
+    local viewport = ui_size()
     local max_h = math.clamp(viewport.Y - SCREEN_MARGIN * 2 - HANDLE_H, 100, PANEL_MAX_HEIGHT)
     local width = math.min(PANEL_WIDTH, viewport.X - SCREEN_MARGIN * 2)
     panel_limit.MaxSize = Vector2.new(width, max_h)
@@ -1145,8 +1157,7 @@ local function set_panel(visible)
 end
 
 do
-    local cam = workspace.CurrentCamera
-    local viewport = cam and cam.ViewportSize or Vector2.new(800, 400)
+    local viewport = ui_size()
     local x = Cfg.ButtonX >= 0 and Cfg.ButtonX or viewport.X - BUTTON_SIZE - 24
     local y = Cfg.ButtonY >= 0 and Cfg.ButtonY or viewport.Y * 0.3
     place_holder(x, y)
