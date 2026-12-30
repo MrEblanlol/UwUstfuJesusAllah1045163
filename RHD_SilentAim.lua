@@ -1,4 +1,4 @@
--- Realistic Home Defense | silent aim + camera aimbot + legit aim humanizer + chams with name tags + auto sprint + no fall damage + touch layout editor | Luau, Roblox executor (touch UI) | ACS framework as dumped, place_version 4916
+-- Realistic Home Defense | silent aim + camera aimbot + legit aim humanizer + chams with name tags + auto sprint + no fall damage + touch layout editor | Luau, Roblox executor (Rayfield UI) | ACS framework as dumped, place_version 4916
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -99,11 +99,6 @@ local DEFAULTS = {
     Aimbot = false, -- camera aimbot, independent of silent aim
     AimStrength = 0.35, -- fraction of the remaining angle closed per frame at 60 fps (1.0 = hard lock), uncalibrated
     AimPart = "Head",
-    ButtonX = -1,
-    ButtonY = -1,
-    PanelSet = false, -- true once the menu was placed by dragging its top bar, false = it follows the SA button
-    PanelX = 0, -- screen position of the menu's top-left while PanelSet is true
-    PanelY = 0,
 }
 
 -- ===== legit aim tuning (all values are uncalibrated starting points, not measured on this game) =====
@@ -152,6 +147,28 @@ for _, api in ipairs({ "hookmetamethod", "getnamecallmethod", "checkcaller", "ne
         warn_msg("executor is missing " .. api .. ", silent aim cannot hook Raycast")
         return
     end
+end
+
+-- ===== Rayfield =====
+-- Loaded before anything gets hooked, so a failed download leaves the game untouched.
+local RAYFIELD_URL = "https://sirius.menu/rayfield"
+local function load_rayfield()
+    if type(loadstring) ~= "function" then
+        warn_msg("executor has no loadstring, cannot load Rayfield")
+        return nil
+    end
+    local ok, lib = pcall(function()
+        return loadstring(game:HttpGet(RAYFIELD_URL))()
+    end)
+    if not ok or type(lib) ~= "table" or type(lib.CreateWindow) ~= "function" then
+        warn_msg("could not load Rayfield from " .. RAYFIELD_URL .. " (" .. tostring(lib) .. ")")
+        return nil
+    end
+    return lib
+end
+local Rayfield = load_rayfield()
+if not Rayfield then
+    return
 end
 
 -- ===== config =====
@@ -647,6 +664,7 @@ end
 genv.RHD_SA_HANDLER = on_raycast
 
 -- ===== UI =====
+-- Overlay pieces (FOV ring, target badge, chams, name tags) stay plain Instances under `gui`; the menu itself is Rayfield.
 local function new(class, props, parent)
     local inst = Instance.new(class)
     for k, v in pairs(props) do
@@ -671,12 +689,6 @@ do
     end
 end
 
-local COLOR_ON = Color3.fromRGB(46, 190, 110)
-local COLOR_OFF = Color3.fromRGB(190, 60, 70)
-local COLOR_PANEL = Color3.fromRGB(24, 24, 30)
-local COLOR_ROW = Color3.fromRGB(40, 40, 50)
-local BUTTON_SIZE = 40
-
 local gui = new("ScreenGui", {
     Name = "RHD_SA",
     ResetOnSpawn = false,
@@ -684,20 +696,10 @@ local gui = new("ScreenGui", {
     DisplayOrder = 999,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, ui_parent)
--- on phones with a notch or rounded corners the default safe-area inset shifts the whole UI, so the menu could not reach the real top edge
+-- on phones with a notch or rounded corners the default safe-area inset shifts the overlay, so the FOV ring would not sit on the real screen center
 pcall(function()
     gui.ScreenInsets = Enum.ScreenInsets.None
 end)
-
--- usable UI size: the ScreenGui's own size once it has one (it matches what the clamps below are measured in), else the camera viewport
-local function ui_size()
-    local size = gui.AbsoluteSize
-    if size.X > 0 and size.Y > 0 then
-        return size
-    end
-    local cam = workspace.CurrentCamera
-    return cam and cam.ViewportSize or Vector2.new(800, 400)
-end
 
 local fov_ring = new("Frame", {
     AnchorPoint = Vector2.new(0.5, 0.5),
@@ -737,173 +739,11 @@ new("TextLabel", {
     TextXAlignment = Enum.TextXAlignment.Left,
 }, lock_badge)
 
-local holder = new("Frame", {
-    BackgroundTransparency = 1,
-    Size = UDim2.fromOffset(BUTTON_SIZE, BUTTON_SIZE),
-}, gui)
-
-local toggle_btn = new("TextButton", {
-    Size = UDim2.fromScale(1, 1),
-    BackgroundColor3 = COLOR_ON,
-    BackgroundTransparency = 0.15,
-    AutoButtonColor = false,
-    Text = "SA",
-    TextColor3 = Color3.new(1, 1, 1),
-    TextSize = 13,
-    Font = Enum.Font.GothamBold,
-}, holder)
-new("UICorner", { CornerRadius = UDim.new(1, 0) }, toggle_btn)
-new("UIStroke", { Thickness = 1.5, Color = Color3.fromRGB(15, 15, 20), Transparency = 0.2 }, toggle_btn)
-
-local PANEL_WIDTH = 312 -- two columns of equal width
-local PANEL_MAX_HEIGHT = 360 -- upper limit; layout_panel lowers it to what the screen can hold, the menu scrolls past it
-local panel = new("ScrollingFrame", {
-    Visible = false,
-    BackgroundColor3 = COLOR_PANEL,
-    BackgroundTransparency = 0.08,
-    BorderSizePixel = 0,
-    Size = UDim2.fromOffset(PANEL_WIDTH, 0),
-    AutomaticSize = Enum.AutomaticSize.Y,
-    CanvasSize = UDim2.new(),
-    AutomaticCanvasSize = Enum.AutomaticSize.Y,
-    ScrollingDirection = Enum.ScrollingDirection.Y,
-    ScrollBarThickness = 3,
-}, holder)
-local panel_limit = new("UISizeConstraint", { MaxSize = Vector2.new(PANEL_WIDTH, PANEL_MAX_HEIGHT) }, panel)
-new("UICorner", { CornerRadius = UDim.new(0, 8) }, panel)
-new("UIPadding", {
-    PaddingTop = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5),
-    PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5),
-}, panel)
-new("UIListLayout", {
-    FillDirection = Enum.FillDirection.Horizontal,
-    Padding = UDim.new(0, 6),
-    SortOrder = Enum.SortOrder.LayoutOrder,
-    VerticalAlignment = Enum.VerticalAlignment.Top,
-}, panel)
-
--- drag bar above the menu: drag it to move the whole menu (the panel itself scrolls, so it can't be the handle)
-local HANDLE_H = 20
-local panel_handle = new("TextButton", {
-    Visible = false,
-    Size = UDim2.fromOffset(PANEL_WIDTH, HANDLE_H),
-    BackgroundColor3 = Color3.fromRGB(58, 58, 72),
-    BackgroundTransparency = 0.05,
-    AutoButtonColor = false,
-    Text = "::::  drag to move  ::::",
-    TextColor3 = Color3.fromRGB(200, 200, 212),
-    TextSize = 11,
-    Font = Enum.Font.GothamMedium,
-}, holder)
-new("UICorner", { CornerRadius = UDim.new(0, 6) }, panel_handle)
-
--- left column: aiming. right column: visuals and utilities
-local function make_column(order)
-    local col = new("Frame", {
-        LayoutOrder = order,
-        BackgroundTransparency = 1,
-        Size = UDim2.new(0.5, -3, 0, 0),
-        AutomaticSize = Enum.AutomaticSize.Y,
-    }, panel)
-    new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, col)
-    return col
-end
-local left_col = make_column(1)
-local right_col = make_column(2)
-
-local function row_button(order, text, column)
-    local btn = new("TextButton", {
-        LayoutOrder = order,
-        Size = UDim2.new(1, 0, 0, 26),
-        BackgroundColor3 = COLOR_ROW,
-        AutoButtonColor = true,
-        Text = text,
-        TextColor3 = Color3.new(1, 1, 1),
-        TextSize = 12,
-        Font = Enum.Font.GothamMedium,
-    }, column)
-    new("UICorner", { CornerRadius = UDim.new(0, 6) }, btn)
-    return btn
-end
-
-local btn_enabled = row_button(1, "", left_col)
-local btn_aimbot = row_button(2, "", left_col)
-local btn_part = row_button(3, "", left_col)
-local btn_team = row_button(4, "", left_col)
-local btn_kill = row_button(5, "", left_col)
--- FOV row = 6, Pull row = 7 (both in left_col)
-local btn_legit = row_button(8, "", left_col)
-
--- small "- value +" row for the legit settings
-local function step_row(order)
-    local row = new("Frame", { LayoutOrder = order, Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1 }, left_col)
-    local minus = new("TextButton", {
-        Size = UDim2.new(0.24, 0, 1, 0), BackgroundColor3 = COLOR_ROW, Text = "-",
-        TextColor3 = Color3.new(1, 1, 1), TextSize = 16, Font = Enum.Font.GothamBold,
-    }, row)
-    local label = new("TextLabel", {
-        Position = UDim2.fromScale(0.26, 0), Size = UDim2.new(0.48, 0, 1, 0), BackgroundTransparency = 1,
-        Text = "", TextColor3 = Color3.new(1, 1, 1), TextSize = 12, Font = Enum.Font.GothamMedium,
-    }, row)
-    local plus = new("TextButton", {
-        Position = UDim2.fromScale(0.76, 0), Size = UDim2.new(0.24, 0, 1, 0), BackgroundColor3 = COLOR_ROW, Text = "+",
-        TextColor3 = Color3.new(1, 1, 1), TextSize = 16, Font = Enum.Font.GothamBold,
-    }, row)
-    new("UICorner", { CornerRadius = UDim.new(0, 6) }, minus)
-    new("UICorner", { CornerRadius = UDim.new(0, 6) }, plus)
-    return label, minus, plus
-end
-local hit_label, hit_minus, hit_plus = step_row(9)
-local gate_label, gate_minus, gate_plus = step_row(10)
-local turn_label, turn_minus, turn_plus = step_row(11)
-local react_label, react_minus, react_plus = step_row(12)
-
-local btn_chams = row_button(1, "", right_col)
-local btn_names = row_button(2, "", right_col)
-local btn_show = row_button(3, "", right_col)
-local btn_pierce = row_button(4, "", right_col)
-local btn_sprint = row_button(5, "", right_col)
-local btn_layout = row_button(6, "Edit buttons", right_col)
-local btn_nofall = row_button(7, "", right_col)
-local btn_forceauto = row_button(8, "", right_col)
-
-local fov_row = new("Frame", { LayoutOrder = 6, Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1 }, left_col)
-local btn_fov_minus = new("TextButton", {
-    Size = UDim2.new(0.24, 0, 1, 0), BackgroundColor3 = COLOR_ROW, Text = "-",
-    TextColor3 = Color3.new(1, 1, 1), TextSize = 16, Font = Enum.Font.GothamBold,
-}, fov_row)
-local fov_label = new("TextLabel", {
-    Position = UDim2.fromScale(0.26, 0), Size = UDim2.new(0.48, 0, 1, 0), BackgroundTransparency = 1,
-    Text = "", TextColor3 = Color3.new(1, 1, 1), TextSize = 12, Font = Enum.Font.GothamMedium,
-}, fov_row)
-local btn_fov_plus = new("TextButton", {
-    Position = UDim2.fromScale(0.76, 0), Size = UDim2.new(0.24, 0, 1, 0), BackgroundColor3 = COLOR_ROW, Text = "+",
-    TextColor3 = Color3.new(1, 1, 1), TextSize = 16, Font = Enum.Font.GothamBold,
-}, fov_row)
-new("UICorner", { CornerRadius = UDim.new(0, 6) }, btn_fov_minus)
-new("UICorner", { CornerRadius = UDim.new(0, 6) }, btn_fov_plus)
-
-local str_row = new("Frame", { LayoutOrder = 7, Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1 }, left_col)
-local btn_str_minus = new("TextButton", {
-    Size = UDim2.new(0.24, 0, 1, 0), BackgroundColor3 = COLOR_ROW, Text = "-",
-    TextColor3 = Color3.new(1, 1, 1), TextSize = 16, Font = Enum.Font.GothamBold,
-}, str_row)
-local str_label = new("TextLabel", {
-    Position = UDim2.fromScale(0.26, 0), Size = UDim2.new(0.48, 0, 1, 0), BackgroundTransparency = 1,
-    Text = "", TextColor3 = Color3.new(1, 1, 1), TextSize = 12, Font = Enum.Font.GothamMedium,
-}, str_row)
-local btn_str_plus = new("TextButton", {
-    Position = UDim2.fromScale(0.76, 0), Size = UDim2.new(0.24, 0, 1, 0), BackgroundColor3 = COLOR_ROW, Text = "+",
-    TextColor3 = Color3.new(1, 1, 1), TextSize = 16, Font = Enum.Font.GothamBold,
-}, str_row)
-new("UICorner", { CornerRadius = UDim.new(0, 6) }, btn_str_minus)
-new("UICorner", { CornerRadius = UDim.new(0, 6) }, btn_str_plus)
-
-local btn_unload = row_button(9, "Unload", right_col)
-btn_unload.BackgroundColor3 = Color3.fromRGB(110, 40, 48)
-
-local function on_off(flag)
-    return flag and "ON" or "OFF"
+local conns = {}
+local function connect(signal, fn)
+    local c = signal:Connect(fn)
+    conns[#conns + 1] = c
+    return c
 end
 
 -- auto sprint state (logic lives in the auto sprint section below)
@@ -923,46 +763,39 @@ do
     end
 end
 
-local function refresh_ui()
-    toggle_btn.BackgroundColor3 = (Cfg.Enabled or Cfg.Aimbot) and COLOR_ON or COLOR_OFF
-    btn_enabled.Text = "Silent aim: " .. on_off(Cfg.Enabled)
-    btn_aimbot.Text = "Aimbot: " .. on_off(Cfg.Aimbot)
-    btn_legit.Text = "Legit aim: " .. on_off(Cfg.Legit)
-    hit_label.Text = string.format("Hit %d%%", math.floor(Cfg.LegitHit * 100 + 0.5))
-    gate_label.Text = string.format("Gate %d\u{00B0}", math.floor(Cfg.LegitGate + 0.5))
-    turn_label.Text = string.format("Turn %d", math.floor(Cfg.LegitTurn + 0.5))
-    react_label.Text = string.format("React %d", math.floor(Cfg.LegitReact + 0.5))
-    btn_chams.Text = "Chams: " .. on_off(Cfg.Chams)
-    btn_names.Text = "Names: " .. on_off(Cfg.Names)
-    btn_team.Text = "Team check: " .. on_off(Cfg.TeamCheck)
-    btn_kill.Text = "Kill check: " .. on_off(Cfg.KillCheck)
-    if Cfg.AimPart == "T/H" then
-        btn_part.Text = string.format("Aim: T/H %s %d", TH.phase == "Head" and "Head" or "Torso", TH.left)
-    else
-        btn_part.Text = "Aim part: " .. Cfg.AimPart
+-- Rayfield labels that show state driven by code (T/H phase, auto sprint health); filled in by build_menu
+local th_label, sprint_label
+local ui_text = {}
+local function set_ui_text(key, element, text)
+    if element and ui_text[key] ~= text then
+        ui_text[key] = text
+        pcall(function()
+            element:Set(text)
+        end)
     end
-    btn_show.Text = "Show FOV: " .. on_off(Cfg.ShowFov)
-    btn_pierce.Text = "Pierce glass: " .. on_off(Cfg.Penetrate)
-    btn_nofall.Text = FallRule and ("No fall dmg: " .. on_off(Cfg.NoFallDamage)) or "No fall dmg: N/A"
-    btn_forceauto.Text = type(genv.getsenv) == "function" and ("Force auto: " .. on_off(Cfg.ForceAuto)) or "Force auto: N/A"
-    if not HAS_TAP_API then
-        btn_sprint.Text = "Auto sprint: N/A"
-    elseif AutoSprint.suspended then
-        btn_sprint.Text = "Auto sprint: STUCK"
-    else
-        btn_sprint.Text = "Auto sprint: " .. on_off(Cfg.AutoSprint)
-    end
-    fov_label.Text = "FOV " .. tostring(Cfg.FovRadius)
-    fov_ring.Size = UDim2.fromOffset(Cfg.FovRadius * 2, Cfg.FovRadius * 2)
-    str_label.Text = string.format("Pull %d%%", math.floor(Cfg.AimStrength * 100 + 0.5))
-    fov_ring.Visible = (Cfg.Enabled or Cfg.Aimbot) and Cfg.ShowFov
 end
 
-local conns = {}
-local function connect(signal, fn)
-    local c = signal:Connect(fn)
-    conns[#conns + 1] = c
-    return c
+local function th_status_text()
+    if Cfg.AimPart ~= "T/H" then
+        return "T/H: not selected"
+    end
+    return string.format("T/H: %s phase, %d kill%s left", TH.phase, TH.left, TH.left == 1 and "" or "s")
+end
+
+local function sprint_status_text()
+    if not HAS_TAP_API then
+        return "Auto sprint: N/A (needs getconnections or firesignal)"
+    elseif AutoSprint.suspended then
+        return "Auto sprint: STUCK, taps did not start a sprint (toggle off and on to retry)"
+    end
+    return "Auto sprint: " .. (Cfg.AutoSprint and "active" or "off")
+end
+
+local function refresh_ui()
+    fov_ring.Size = UDim2.fromOffset(Cfg.FovRadius * 2, Cfg.FovRadius * 2)
+    fov_ring.Visible = (Cfg.Enabled or Cfg.Aimbot) and Cfg.ShowFov
+    set_ui_text("th", th_label, th_status_text())
+    set_ui_text("sprint", sprint_label, sprint_status_text())
 end
 
 on_th_change = refresh_ui
@@ -976,7 +809,23 @@ end
 -- The game has its own editor for the mobile buttons (ReplicatedStorage.TouchLayout.OpenEditor: drag, resize, hide,
 -- SAVE -> ShopRequest "SetTouchLayout", stored in the player's TouchLayout attribute). The game only offers it from
 -- the lobby settings menu; this opens the same editor from our menu. Positions are the game's, not re-implemented here.
+-- The editor modal sits under CoreGui, so the Rayfield window is hidden while it is open and brought back afterwards.
 local TouchLayoutModule
+local hidden_for_editor = false
+local function set_menu_for_editor(editing)
+    if editing then
+        hidden_for_editor = true
+        pcall(function()
+            Rayfield:SetVisibility(false)
+        end)
+    elseif hidden_for_editor then
+        hidden_for_editor = false
+        pcall(function()
+            Rayfield:SetVisibility(true)
+        end)
+    end
+end
+
 local function open_layout_editor()
     if not TouchLayoutModule then
         local mod = ReplicatedStorage:FindFirstChild("TouchLayout")
@@ -990,78 +839,25 @@ local function open_layout_editor()
             return
         end
         TouchLayoutModule = result
-        -- the editor modal sits under CoreGui, so hide our own button while it is open
         if typeof(result.Changed) == "RBXScriptSignal" and type(result.Editing) == "function" then
             connect(result.Changed, function()
                 local ok_edit, editing = pcall(result.Editing)
-                holder.Visible = not (ok_edit and editing == true)
+                set_menu_for_editor(ok_edit and editing == true)
             end)
         end
     end
     if type(TouchLayoutModule.Editing) == "function" and TouchLayoutModule.Editing() then
         return
     end
-    panel.Visible = false
+    set_menu_for_editor(true)
     task.spawn(function()
         local ok, err = pcall(TouchLayoutModule.OpenEditor)
         if not ok then
             warn_msg("edit buttons: " .. tostring(err))
+            set_menu_for_editor(false)
         end
     end)
 end
-
-connect(btn_team.Activated, function() Cfg.TeamCheck = not Cfg.TeamCheck; changed() end)
-connect(btn_kill.Activated, function() Cfg.KillCheck = not Cfg.KillCheck; changed() end)
-connect(btn_enabled.Activated, function() Cfg.Enabled = not Cfg.Enabled; changed() end)
-connect(btn_aimbot.Activated, function() Cfg.Aimbot = not Cfg.Aimbot; changed() end)
-connect(btn_legit.Activated, function() Cfg.Legit = not Cfg.Legit; Engaged = nil; changed() end)
--- legit settings: hit chance +-5%, gate +-1 degree, turn cap +-40 deg/s, reaction +-20 ms (existing targets keep their roll)
-connect(hit_minus.Activated, function() Cfg.LegitHit = math.clamp(math.floor(Cfg.LegitHit * 20 + 0.5) / 20 - 0.05, 0.2, 1); changed() end)
-connect(hit_plus.Activated, function() Cfg.LegitHit = math.clamp(math.floor(Cfg.LegitHit * 20 + 0.5) / 20 + 0.05, 0.2, 1); changed() end)
-connect(gate_minus.Activated, function() Cfg.LegitGate = math.clamp(math.floor(Cfg.LegitGate + 0.5) - 1, 1, 30); changed() end)
-connect(gate_plus.Activated, function() Cfg.LegitGate = math.clamp(math.floor(Cfg.LegitGate + 0.5) + 1, 1, 30); changed() end)
-connect(turn_minus.Activated, function() Cfg.LegitTurn = math.clamp(math.floor(Cfg.LegitTurn / 40 + 0.5) * 40 - 40, 60, 1500); changed() end)
-connect(turn_plus.Activated, function() Cfg.LegitTurn = math.clamp(math.floor(Cfg.LegitTurn / 40 + 0.5) * 40 + 40, 60, 1500); changed() end)
-connect(react_minus.Activated, function() Cfg.LegitReact = math.clamp(math.floor(Cfg.LegitReact / 20 + 0.5) * 20 - 20, 0, 600); changed() end)
-connect(react_plus.Activated, function() Cfg.LegitReact = math.clamp(math.floor(Cfg.LegitReact / 20 + 0.5) * 20 + 20, 0, 600); changed() end)
-connect(btn_chams.Activated, function() Cfg.Chams = not Cfg.Chams; changed() end)
-connect(btn_names.Activated, function() Cfg.Names = not Cfg.Names; changed() end)
-connect(btn_show.Activated, function() Cfg.ShowFov = not Cfg.ShowFov; changed() end)
-connect(btn_pierce.Activated, function() Cfg.Penetrate = not Cfg.Penetrate; changed() end)
-connect(btn_sprint.Activated, function()
-    if not HAS_TAP_API then
-        warn_msg("auto sprint needs getconnections or firesignal, this executor has neither")
-        return
-    end
-    Cfg.AutoSprint = not Cfg.AutoSprint
-    AutoSprint.suspended, AutoSprint.fails, AutoSprint.awaiting = false, 0, false
-    changed()
-end)
-connect(btn_layout.Activated, open_layout_editor)
-connect(btn_nofall.Activated, function()
-    if not FallRule then
-        warn_msg("no fall damage: ReplicatedStorage.FallDamageConfig not found on this build")
-        return
-    end
-    Cfg.NoFallDamage = not Cfg.NoFallDamage
-    changed()
-end)
-connect(btn_forceauto.Activated, function()
-    if type(genv.getsenv) ~= "function" then
-        warn_msg("force auto needs getsenv, this executor does not have it")
-        return
-    end
-    Cfg.ForceAuto = not Cfg.ForceAuto
-    changed()
-end)
-connect(btn_part.Activated, function()
-    local idx = table.find(AIM_ORDER, Cfg.AimPart) or 1
-    Cfg.AimPart = AIM_ORDER[idx % #AIM_ORDER + 1]
-    if Cfg.AimPart == "T/H" then
-        th_reset()
-    end
-    changed()
-end)
 
 -- ReplicatedStorage.KillFeed (RemoteEvent) is what the game's own kill feed listens to: data.KillerId / data.VictimId
 -- as dumped. Only kills made by the local player advance T/H. Read-only connection, nothing is sent.
@@ -1084,176 +880,166 @@ if kill_feed and kill_feed:IsA("RemoteEvent") then
 else
     warn_msg("T/H: ReplicatedStorage.KillFeed not found on this build, kills cannot be counted")
 end
-connect(btn_fov_minus.Activated, function() Cfg.FovRadius = math.clamp(Cfg.FovRadius - 10, 20, 600); changed() end)
-connect(btn_fov_plus.Activated, function() Cfg.FovRadius = math.clamp(Cfg.FovRadius + 10, 20, 600); changed() end)
-connect(btn_str_minus.Activated, function() Cfg.AimStrength = math.clamp(math.floor(Cfg.AimStrength * 20 + 0.5) / 20 - 0.05, 0.05, 1); changed() end)
-connect(btn_str_plus.Activated, function() Cfg.AimStrength = math.clamp(math.floor(Cfg.AimStrength * 20 + 0.5) / 20 + 0.05, 0.05, 1); changed() end)
 
-local function clamp_holder(x, y)
-    local viewport = ui_size()
-    return math.clamp(x, 0, math.max(0, viewport.X - BUTTON_SIZE)), math.clamp(y, 0, math.max(0, viewport.Y - BUTTON_SIZE))
-end
+-- ===== Rayfield menu =====
+-- Tabs: Aim / Legit / Visuals / Misc. Rayfield's own config saving is off, our JSON (GAME.ConfigFile) stays the only
+-- source of saved settings. On a touch-only device Rayfield shows its own "SA" button while the window is hidden;
+-- on keyboard the toggle key is K.
+local request_unload = nil -- set to unload() once it exists
 
-local function place_holder(x, y)
-    local cx, cy = clamp_holder(x, y)
-    holder.Position = UDim2.fromOffset(cx, cy)
-end
+local function build_menu()
+    local Window = Rayfield:CreateWindow({
+        Name = "RHD Silent Aim",
+        LoadingTitle = "RHD Silent Aim",
+        LoadingSubtitle = "silent aim, aimbot, chams",
+        ShowText = "SA",
+        Theme = "Default",
+        ToggleUIKeybind = "K",
+        DisableRayfieldPrompts = true,
+        DisableBuildWarnings = true,
+        ConfigurationSaving = { Enabled = false },
+        KeySystem = false,
+    })
+    local tab_aim = Window:CreateTab("Aim")
+    local tab_legit = Window:CreateTab("Legit")
+    local tab_vis = Window:CreateTab("Visuals")
+    local tab_misc = Window:CreateTab("Misc")
 
--- keeps the whole menu on screen: the height is capped to the viewport (the menu scrolls inside it), it opens below
--- the SA button when that fits, otherwise above, otherwise it is pushed to fit; sideways it is pulled back inside too
-local SCREEN_MARGIN = 8
-local HANDLE_KEEP = 60 -- px of the drag bar that always stay on screen when the menu is dragged by hand
-local function layout_panel()
-    local viewport = ui_size()
-    local max_h = math.clamp(viewport.Y - SCREEN_MARGIN * 2 - HANDLE_H, 100, PANEL_MAX_HEIGHT)
-    local width = math.min(PANEL_WIDTH, viewport.X - SCREEN_MARGIN * 2)
-    panel_limit.MaxSize = Vector2.new(width, max_h)
-    local height = panel.AbsoluteSize.Y > 0 and math.min(panel.AbsoluteSize.Y, max_h) or max_h
-    local block = height + HANDLE_H -- drag bar + panel
-    local abs = holder.AbsolutePosition
-
-    local left, top
-    if Cfg.PanelSet then
-        left, top = Cfg.PanelX, Cfg.PanelY -- placed by dragging the bar
-    else
-        left = abs.X
-        if left + width > viewport.X - SCREEN_MARGIN then
-            left = abs.X + BUTTON_SIZE - width
-        end
-        top = abs.Y + BUTTON_SIZE + 4
-        if top + block > viewport.Y - SCREEN_MARGIN then
-            top = abs.Y - 4 - block
-        end
-    end
-    if Cfg.PanelSet then
-        -- placed by hand: any direction, even partly off screen, as long as HANDLE_KEEP pixels of the bar stay reachable
-        left = math.clamp(left, HANDLE_KEEP - width, viewport.X - HANDLE_KEEP)
-        top = math.clamp(top, 0, viewport.Y - HANDLE_H - 12)
-        Cfg.PanelX, Cfg.PanelY = left, top
-    else
-        left = math.clamp(left, SCREEN_MARGIN, math.max(SCREEN_MARGIN, viewport.X - width - SCREEN_MARGIN))
-        top = math.clamp(top, SCREEN_MARGIN, math.max(SCREEN_MARGIN, viewport.Y - block - SCREEN_MARGIN))
+    local function add_toggle(tab, name, key, after)
+        return tab:CreateToggle({
+            Name = name,
+            CurrentValue = Cfg[key] == true,
+            Callback = function(value)
+                Cfg[key] = value == true
+                if after then
+                    after(Cfg[key])
+                end
+                changed()
+            end,
+        })
     end
 
-    panel_handle.Size = UDim2.fromOffset(width, HANDLE_H)
-    panel_handle.Position = UDim2.fromOffset(left - abs.X, top - abs.Y)
-    panel.AnchorPoint = Vector2.new(0, 0)
-    panel.Position = UDim2.fromOffset(left - abs.X, top - abs.Y + HANDLE_H)
-end
-
-local function set_panel(visible)
-    if visible then
-        layout_panel()
+    -- feature that depends on an executor API or a game module: greyed to "(N/A)" and bounces back to off when unavailable
+    local function add_guarded_toggle(tab, name, key, available, why, after)
+        local element
+        element = tab:CreateToggle({
+            Name = available and name or (name .. " (N/A)"),
+            CurrentValue = available and Cfg[key] == true or false,
+            Callback = function(value)
+                if not available then
+                    if value == true then
+                        warn_msg(why)
+                        if element then
+                            element:Set(false)
+                        end
+                    end
+                    return
+                end
+                Cfg[key] = value == true
+                if after then
+                    after(Cfg[key])
+                end
+                changed()
+            end,
+        })
+        return element
     end
-    panel.Visible = visible
-    if visible then
-        -- the real content height is only known after the first layout pass, so place it once more
-        task.defer(function()
-            if panel.Visible then
-                layout_panel()
+
+    -- scale: UI units per config unit (Pull and Hit are fractions in Cfg, percent in the menu)
+    local function add_slider(tab, name, key, lo, hi, step, suffix, scale)
+        scale = scale or 1
+        return tab:CreateSlider({
+            Name = name,
+            Range = { lo, hi },
+            Increment = step,
+            Suffix = suffix,
+            CurrentValue = math.clamp(Cfg[key] * scale, lo, hi),
+            Callback = function(value)
+                if type(value) ~= "number" then
+                    return
+                end
+                Cfg[key] = math.clamp(value / scale, lo / scale, hi / scale)
+                changed()
+            end,
+        })
+    end
+
+    -- Aim
+    tab_aim:CreateSection("Targeting")
+    add_toggle(tab_aim, "Silent aim", "Enabled")
+    add_toggle(tab_aim, "Aimbot", "Aimbot")
+    tab_aim:CreateDropdown({
+        Name = "Aim part",
+        Options = table.clone(AIM_ORDER),
+        CurrentOption = { Cfg.AimPart },
+        MultipleOptions = false,
+        Callback = function(option)
+            local choice = type(option) == "table" and option[1] or option
+            if not AIM_SETS[choice] or choice == Cfg.AimPart then
+                return
             end
+            Cfg.AimPart = choice
+            if choice == "T/H" then
+                th_reset()
+            end
+            changed()
+        end,
+    })
+    th_label = tab_aim:CreateLabel(th_status_text())
+    ui_text.th = th_status_text()
+    add_toggle(tab_aim, "Team check", "TeamCheck")
+    add_toggle(tab_aim, "Kill check", "KillCheck")
+    add_toggle(tab_aim, "Pierce glass", "Penetrate")
+    tab_aim:CreateSection("Strength")
+    add_slider(tab_aim, "FOV radius", "FovRadius", 20, 600, 10, "px")
+    add_slider(tab_aim, "Aimbot pull", "AimStrength", 5, 100, 5, "%", 100)
+
+    -- Legit
+    tab_legit:CreateSection("Humanizer")
+    add_toggle(tab_legit, "Legit aim", "Legit", function()
+        Engaged = nil
+    end)
+    add_slider(tab_legit, "Hit chance", "LegitHit", 20, 100, 5, "%", 100)
+    add_slider(tab_legit, "Gate", "LegitGate", 1, 30, 1, "deg")
+    add_slider(tab_legit, "Turn cap", "LegitTurn", 60, 1500, 20, "deg/s")
+    add_slider(tab_legit, "Reaction", "LegitReact", 0, 600, 20, "ms")
+
+    -- Visuals
+    tab_vis:CreateSection("ESP")
+    add_toggle(tab_vis, "Chams", "Chams")
+    add_toggle(tab_vis, "Names", "Names")
+    add_toggle(tab_vis, "Show FOV ring", "ShowFov")
+
+    -- Misc
+    tab_misc:CreateSection("Movement")
+    add_guarded_toggle(tab_misc, "Auto sprint", "AutoSprint", HAS_TAP_API,
+        "auto sprint needs getconnections or firesignal, this executor has neither",
+        function()
+            AutoSprint.suspended, AutoSprint.fails, AutoSprint.awaiting = false, 0, false
         end)
-    end
+    sprint_label = tab_misc:CreateLabel(sprint_status_text())
+    ui_text.sprint = sprint_status_text()
+    add_guarded_toggle(tab_misc, "No fall damage", "NoFallDamage", FallRule ~= nil,
+        "no fall damage: ReplicatedStorage.FallDamageConfig not found on this build")
+    tab_misc:CreateSection("Weapons")
+    add_guarded_toggle(tab_misc, "Force auto", "ForceAuto", type(genv.getsenv) == "function",
+        "force auto needs getsenv, this executor does not have it")
+    tab_misc:CreateSection("Other")
+    tab_misc:CreateButton({
+        Name = "Edit touch buttons",
+        Callback = open_layout_editor,
+    })
+    tab_misc:CreateButton({
+        Name = "Unload",
+        Callback = function()
+            if request_unload then
+                request_unload()
+            end
+        end,
+    })
 end
 
-do
-    local viewport = ui_size()
-    local x = Cfg.ButtonX >= 0 and Cfg.ButtonX or viewport.X - BUTTON_SIZE - 24
-    local y = Cfg.ButtonY >= 0 and Cfg.ButtonY or viewport.Y * 0.3
-    place_holder(x, y)
-end
-
--- tap = open/close the panel, drag = move
-local drag = { input = nil, start = Vector2.zero, origin = Vector2.zero, moved = false }
-local function is_pointer(input)
-    return input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1
-end
-
-connect(toggle_btn.InputBegan, function(input)
-    if drag.input or not is_pointer(input) then
-        return
-    end
-    drag.input = input
-    drag.start = Vector2.new(input.Position.X, input.Position.Y)
-    drag.origin = Vector2.new(holder.AbsolutePosition.X, holder.AbsolutePosition.Y)
-    drag.moved = false
-end)
-
-connect(UserInputService.InputChanged, function(input)
-    local active = drag.input
-    if not active then
-        return
-    end
-    local tracks = input == active
-        or (input.UserInputType == Enum.UserInputType.MouseMovement and active.UserInputType == Enum.UserInputType.MouseButton1)
-    if not tracks then
-        return
-    end
-    local delta = Vector2.new(input.Position.X, input.Position.Y) - drag.start
-    if not drag.moved and delta.Magnitude > 8 then
-        drag.moved = true
-        panel.Visible = false
-    end
-    if drag.moved then
-        place_holder(drag.origin.X + delta.X, drag.origin.Y + delta.Y)
-    end
-end)
-
-connect(UserInputService.InputEnded, function(input)
-    if input ~= drag.input then
-        return
-    end
-    local moved = drag.moved
-    drag.input = nil
-    if moved then
-        Cfg.ButtonX = holder.AbsolutePosition.X
-        Cfg.ButtonY = holder.AbsolutePosition.Y
-        Cfg.PanelSet = false -- moving the SA button makes the menu follow it again
-        save_config()
-    else
-        set_panel(not panel.Visible)
-    end
-end)
-
--- the bar follows the panel's visibility, whoever hides the panel
-connect(panel:GetPropertyChangedSignal("Visible"), function()
-    panel_handle.Visible = panel.Visible
-end)
-
--- drag the bar to move the whole menu; the spot is saved
-local pdrag = { input = nil, start = Vector2.zero, origin = Vector2.zero }
-connect(panel_handle.InputBegan, function(input)
-    if pdrag.input or not is_pointer(input) then
-        return
-    end
-    pdrag.input = input
-    pdrag.start = Vector2.new(input.Position.X, input.Position.Y)
-    pdrag.origin = Vector2.new(panel_handle.AbsolutePosition.X, panel_handle.AbsolutePosition.Y)
-end)
-
-connect(UserInputService.InputChanged, function(input)
-    local active = pdrag.input
-    if not active then
-        return
-    end
-    local tracks = input == active
-        or (input.UserInputType == Enum.UserInputType.MouseMovement and active.UserInputType == Enum.UserInputType.MouseButton1)
-    if not tracks then
-        return
-    end
-    local delta = Vector2.new(input.Position.X, input.Position.Y) - pdrag.start
-    Cfg.PanelSet = true
-    Cfg.PanelX, Cfg.PanelY = pdrag.origin.X + delta.X, pdrag.origin.Y + delta.Y
-    layout_panel() -- keeps the bar reachable and writes the clamped spot back
-end)
-
-connect(UserInputService.InputEnded, function(input)
-    if input ~= pdrag.input then
-        return
-    end
-    pdrag.input = nil
-    save_config()
-end)
+local menu_ok, menu_err = pcall(build_menu)
 
 -- ===== chams: team color, red while nothing blocks the view =====
 local VISIBLE_COLOR = Color3.fromRGB(255, 45, 45)
@@ -2055,11 +1841,19 @@ local function unload()
     names_folder:Destroy()
     table.clear(labels)
     gui:Destroy()
+    pcall(function()
+        Rayfield:Destroy()
+    end)
     genv.RHD_SA = nil
 end
 genv.RHD_SA = { unload = unload, config = Cfg }
+request_unload = unload
 
-connect(btn_unload.Activated, unload)
+if not menu_ok then
+    warn_msg("Rayfield menu failed to build (" .. tostring(menu_err) .. "), unloading")
+    unload()
+    return
+end
 
 connect(RunService.RenderStepped, function()
     local now = os.clock()
@@ -2079,4 +1873,4 @@ connect(RunService.RenderStepped, function()
 end)
 
 refresh_ui()
-print("[RHD-SA] loaded. tap SA = open/close menu, drag SA = move. Aimbot and auto sprint are OFF by default, enable them in the menu.")
+print("[RHD-SA] loaded. Rayfield menu: K on keyboard, the SA button on touch. Aimbot and auto sprint are OFF by default, enable them in the menu.")
