@@ -1,4 +1,4 @@
--- Realistic Home Defense | silent aim + camera aimbot + legit aim humanizer + chams with name tags + auto sprint + no fall damage + touch layout editor | Luau, Roblox executor (Rayfield UI) | ACS framework as dumped, place_version 4916
+-- Realistic Home Defense | silent aim + camera aimbot + legit aim humanizer + chams with name tags + auto sprint + no fall damage + gun mods + touch layout editor | Luau, Roblox executor (Rayfield UI) | ACS framework as dumped, place_version 4916
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -89,8 +89,24 @@ local DEFAULTS = {
     FovRadius = 150, -- pixels from screen center, shared by silent aim and aimbot
     Penetrate = true, -- wall check treats breakable glass as open: CastRay lets bullets through it, so targets behind it stay valid
     NoFallDamage = false, -- lands you on a brief client-only platform before a fall gets long enough to hurt, see the no fall damage section
+    NoFallState = false, -- second, independent way: keeps the Freefall humanoid state disabled so the game's fall measuring never starts, see the no fall damage section
     AutoSprint = false, -- taps the game's own mobile Sprint button while you move; needs getconnections or firesignal
     ForceAuto = false, -- hold Fire and semi/burst/bolt/pump guns keep firing at the gun's own cycle speed, see the force auto section
+    NoRecoil = false, -- ACS Config recoil scales (CameraRecoilScale, GunRecoilScale, CameraShake, CameraJolt, RumbleAngle) times RecoilKeep, see the gun mods section
+    RecoilKeep = 0, -- fraction of the game's recoil that stays while No recoil is on (0 = none)
+    NoSpread = false, -- live gun settings: MinSpread, MaxSpread, AimInaccuracyStepAmount, WalkMult set to 0
+    NoSway = false, -- GunSway.Settings BreathRested, WanderRested, BreathAimed times SwayKeep
+    SwayKeep = 0, -- fraction of the idle breathing and wander that stays while No sway is on (0 = none)
+    RapidFire = false, -- live gun settings: ShootRate times FireRateMul
+    FireRateMul = 1.5, -- uncalibrated
+    UnlockAuto = false, -- live gun settings: FireModes.Auto and ChangeFiremode on for semi, burst and auto guns; cycle with the fire mode key
+    FastAds = false, -- live gun settings: adsTime times AdsTimeMul
+    AdsTimeMul = 0.3, -- uncalibrated
+    FastDraw = false, -- TransitionTiming.Settings Pace, Ready.Up/Down, Run.Into/Out times DrawTimeMul; ready times are cached per equip, so re-equip once
+    DrawTimeMul = 0.5, -- uncalibrated
+    InfAmmo = false, -- keeps the mag counter (an upvalue of ACS_Framework Shoot) at the mag size, needs a unique HUD match
+    FireWhileRunning = false, -- GunControl.TooFast reports false, so Fire is not blocked while running
+    NoAirLimits = false, -- GunControl.Airborne reports false: aim, weapon switch and the other in-air refusals are lifted
     Legit = true, -- humanized aim: hit chance, random hitbox offsets, head/body mix, reaction time, speed-capped pull, see the LEGIT block
     LegitHit = 0.78, -- centre of the per-target hit chance (rolled within +-0.08 of it)
     LegitGate = 7, -- degrees: silent aim only corrects a shot when the crosshair is already this close to the target point
@@ -208,6 +224,11 @@ local function load_config()
     Cfg.LegitGate = math.clamp(Cfg.LegitGate, 1, 30)
     Cfg.LegitTurn = math.clamp(Cfg.LegitTurn, 60, 1500)
     Cfg.LegitReact = math.clamp(Cfg.LegitReact, 0, 600)
+    Cfg.RecoilKeep = math.clamp(Cfg.RecoilKeep, 0, 1)
+    Cfg.SwayKeep = math.clamp(Cfg.SwayKeep, 0, 1)
+    Cfg.FireRateMul = math.clamp(Cfg.FireRateMul, 1, 3)
+    Cfg.AdsTimeMul = math.clamp(Cfg.AdsTimeMul, 0.1, 1)
+    Cfg.DrawTimeMul = math.clamp(Cfg.DrawTimeMul, 0.2, 1)
 end
 
 local save_token = 0
@@ -287,6 +308,102 @@ local function probe_botlist()
         end
     end
 end
+
+-- ===== gun mods: probes =====
+-- Client-side and reversible: every value that gets changed is saved first and put back when the toggle goes off or the
+-- script unloads. Three places are touched, all taken from the dump (place_version 4916):
+--   * ACS_Engine.GameRules.Config   frozen module table; CameraRecoilScale, GunRecoilScale, CameraShake, CameraJolt and
+--                                   RumbleAngle scale the recoil in ACS_Framework Recoil() (all read as `Config.X or default`)
+--   * the live gun settings table   ACS_Framework copies ACS_Settings into a plain table per equipped tool (copySettings,
+--                                   upvalue v6 of Shoot). ShootRate, adsTime, the spread fields and the hit stats live there
+--   * ACS_Engine.Modules.GunControl TooFast() gates firing while the character moves faster than its walk limit, and
+--                                   Airborne() gates aiming, weapon switching and most other actions while jumping
+--   * ACS_Engine.Modules.GunSway    Settings.BreathRested / WanderRested / BreathAimed drive the idle weapon movement
+--   * ACS_Engine.Modules.TransitionTiming  Settings.Pace, Ready and Run set how long equip, ready stance and sprint
+--                                   transitions take (read at call time; the ready times are cached at equip)
+-- Damage values are deliberately not touched: the hit stats sent with Events.Damage did not change damage on this server.
+local GM = {
+    active = true,
+    config = nil, -- the game's Config table
+    gunctl = nil, -- GunControl module table
+    sway = nil, -- GunSway module table
+    timing = nil, -- TransitionTiming module table
+    config_saved = {}, -- key -> value before the mod touched it
+    sway_saved = {}, -- "path" -> value before the mod touched it
+    timing_saved = {},
+    wraps = {}, -- GunControl function name -> { orig, wrap }
+    live_saved = setmetatable({}, { __mode = "k" }), -- live settings table -> snapshot of every key the mods can write
+    tool = nil,
+    live = nil,
+    env = nil,
+    ammo_fn = nil,
+    ammo_idx = nil,
+    gc_tries = 0,
+    gc_next = 0,
+    hud_at = 0,
+    next_tick = 0,
+    warned = {},
+    text = "Gun mods: no gun equipped",
+    label = nil,
+}
+local GM_UP_GET = (type(debug) == "table" and type(debug.getupvalues) == "function" and debug.getupvalues) or genv.getupvalues
+local GM_UP_SET = (type(debug) == "table" and type(debug.setupvalue) == "function" and debug.setupvalue) or genv.setupvalue
+
+do
+    local engine = ReplicatedStorage:FindFirstChild("ACS_Engine")
+    local rules = engine and engine:FindFirstChild("GameRules")
+    local config_script = rules and rules:FindFirstChild("Config")
+    if config_script and config_script:IsA("ModuleScript") then
+        local ok, mod = pcall(require, config_script)
+        if ok and type(mod) == "table" and type(mod.CameraRecoilScale) == "number" and type(mod.GunRecoilScale) == "number" then
+            GM.config = mod
+        end
+    end
+    local modules = engine and engine:FindFirstChild("Modules")
+    local control_script = modules and modules:FindFirstChild("GunControl")
+    if control_script and control_script:IsA("ModuleScript") then
+        local ok, mod = pcall(require, control_script)
+        if ok and type(mod) == "table" and type(mod.TooFast) == "function" and type(mod.Airborne) == "function" then
+            GM.gunctl = mod
+        end
+    end
+    local sway_script = modules and modules:FindFirstChild("GunSway")
+    if sway_script and sway_script:IsA("ModuleScript") then
+        local ok, mod = pcall(require, sway_script)
+        if ok and type(mod) == "table" and type(mod.Settings) == "table" and type(mod.Settings.BreathRested) == "number" then
+            GM.sway = mod
+        end
+    end
+    local timing_script = modules and modules:FindFirstChild("TransitionTiming")
+    if timing_script and timing_script:IsA("ModuleScript") then
+        local ok, mod = pcall(require, timing_script)
+        local s = ok and type(mod) == "table" and mod.Settings
+        if s and type(s.Pace) == "number" and type(s.Ready) == "table" and type(s.Run) == "table" then
+            GM.timing = mod
+        end
+    end
+end
+
+local function gm_make_writable(t)
+    if not table.isfrozen(t) then
+        return true
+    end
+    if type(genv.setreadonly) == "function" then
+        pcall(genv.setreadonly, t, false)
+    end
+    if table.isfrozen(t) and type(genv.make_writeable) == "function" then
+        pcall(genv.make_writeable, t)
+    end
+    return not table.isfrozen(t)
+end
+
+GM.can_config = GM.config ~= nil
+    and (not table.isfrozen(GM.config) or type(genv.setreadonly) == "function" or type(genv.make_writeable) == "function")
+GM.can_live = (type(genv.getsenv) == "function" and type(GM_UP_GET) == "function") or type(genv.getgc) == "function"
+GM.can_ammo = type(genv.getsenv) == "function" and type(GM_UP_GET) == "function" and type(GM_UP_SET) == "function"
+GM.can_run = GM.gunctl ~= nil
+GM.can_sway = GM.sway ~= nil
+GM.can_timing = GM.timing ~= nil
 
 -- ===== target logic =====
 local Current = nil -- { part, char, hum, t, eng }
@@ -903,6 +1020,7 @@ local function build_menu()
     local tab_aim = Window:CreateTab("Aim")
     local tab_legit = Window:CreateTab("Legit")
     local tab_vis = Window:CreateTab("Visuals")
+    local tab_gun = Window:CreateTab("Gun mods")
     local tab_misc = Window:CreateTab("Misc")
 
     local function add_toggle(tab, name, key, after)
@@ -1010,6 +1128,38 @@ local function build_menu()
     add_toggle(tab_vis, "Names", "Names")
     add_toggle(tab_vis, "Show FOV ring", "ShowFov")
 
+    -- Gun mods
+    tab_gun:CreateSection("Recoil and spread")
+    add_guarded_toggle(tab_gun, "No recoil", "NoRecoil", GM.can_config,
+        "no recoil needs ACS_Engine.GameRules.Config plus setreadonly or make_writeable")
+    add_slider(tab_gun, "Recoil kept", "RecoilKeep", 0, 100, 5, "%", 100)
+    add_guarded_toggle(tab_gun, "No spread", "NoSpread", GM.can_live,
+        "no spread needs getsenv with getupvalues, or getgc, to reach the live gun settings")
+    add_guarded_toggle(tab_gun, "No sway", "NoSway", GM.can_sway,
+        "no sway: ACS_Engine.Modules.GunSway not found on this build")
+    add_slider(tab_gun, "Sway kept", "SwayKeep", 0, 100, 5, "%", 100)
+    tab_gun:CreateSection("Handling")
+    add_guarded_toggle(tab_gun, "Rapid fire", "RapidFire", GM.can_live,
+        "rapid fire needs getsenv with getupvalues, or getgc, to reach the live gun settings")
+    add_slider(tab_gun, "Fire rate", "FireRateMul", 1, 3, 0.1, "x")
+    add_guarded_toggle(tab_gun, "Unlock auto fire mode", "UnlockAuto", GM.can_live,
+        "unlock auto needs getsenv with getupvalues, or getgc, to reach the live gun settings")
+    add_guarded_toggle(tab_gun, "Fast ADS", "FastAds", GM.can_live,
+        "fast ADS needs getsenv with getupvalues, or getgc, to reach the live gun settings")
+    add_slider(tab_gun, "ADS time", "AdsTimeMul", 0.1, 1, 0.05, "x")
+    add_guarded_toggle(tab_gun, "Fast draw and ready", "FastDraw", GM.can_timing,
+        "fast draw: ACS_Engine.Modules.TransitionTiming not found on this build")
+    add_slider(tab_gun, "Draw and ready time", "DrawTimeMul", 0.2, 1, 0.05, "x")
+    add_guarded_toggle(tab_gun, "Infinite mag", "InfAmmo", GM.can_ammo,
+        "infinite mag needs getsenv, getupvalues and setupvalue")
+    tab_gun:CreateSection("Movement gates")
+    add_guarded_toggle(tab_gun, "Fire while running", "FireWhileRunning", GM.can_run,
+        "fire while running: ACS_Engine.Modules.GunControl not found on this build")
+    add_guarded_toggle(tab_gun, "No airborne limits", "NoAirLimits", GM.can_run,
+        "no airborne limits: ACS_Engine.Modules.GunControl not found on this build")
+    GM.label = tab_gun:CreateLabel(GM.text)
+    ui_text.gm = GM.text
+
     -- Misc
     tab_misc:CreateSection("Movement")
     add_guarded_toggle(tab_misc, "Auto sprint", "AutoSprint", HAS_TAP_API,
@@ -1021,6 +1171,7 @@ local function build_menu()
     ui_text.sprint = sprint_status_text()
     add_guarded_toggle(tab_misc, "No fall damage", "NoFallDamage", FallRule ~= nil,
         "no fall damage: ReplicatedStorage.FallDamageConfig not found on this build")
+    add_toggle(tab_misc, "No fall: Freefall state off", "NoFallState")
     tab_misc:CreateSection("Weapons")
     add_guarded_toggle(tab_misc, "Force auto", "ForceAuto", type(genv.getsenv) == "function",
         "force auto needs getsenv, this executor does not have it")
@@ -1456,8 +1607,9 @@ local function no_fall_step()
     -- debug: health lost right after touching ground, next to the airborne drop it followed
     if genv.RHD_SA_DEBUG then
         if fall_state.health and hum.Health < fall_state.health and now - fall_state.grounded_t < 0.6 then
-            print(string.format("[RHD-SA] no fall: health -%.1f right after landing, last airborne drop %.1f studs, %d cushions",
-                fall_state.health - hum.Health, fall_state.last_drop, fall_state.segments))
+            print(string.format("[RHD-SA] no fall: health -%.1f right after landing, last airborne drop %.1f studs, %d cushions, state %s, Freefall enabled %s",
+                fall_state.health - hum.Health, fall_state.last_drop, fall_state.segments, tostring(hum:GetState()),
+                tostring(hum:GetStateEnabled(Enum.HumanoidStateType.Freefall))))
         end
         fall_state.health = hum.Health
     end
@@ -1520,6 +1672,41 @@ end
 
 connect(RunService.Heartbeat, function()
     pcall(no_fall_step)
+end)
+
+-- Second way, independent of the cushion. ACS_Framework's own copy of the rule starts measuring a fall when the humanoid
+-- enters the Freefall state and only counts the landing when the state afterwards is Landed, Running or RunningNoPhysics.
+-- The server script that really removes health is not in the dump, so that the server works the same way is a guess.
+-- With the Freefall state disabled the humanoid never enters it, so a measurement keyed on it never starts. Side effects:
+-- no falling animation, and the framework's "no jump while in Freefall" check no longer stops a jump in the air (the
+-- jump cooldown still applies). The state is switched back on when the toggle goes off, on death and on unload.
+local fall_hum = nil
+local function fall_state_restore()
+    local hum = fall_hum
+    fall_hum = nil
+    if hum and hum.Parent then
+        pcall(hum.SetStateEnabled, hum, Enum.HumanoidStateType.Freefall, true)
+    end
+end
+
+local function no_fall_state_step()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not Cfg.NoFallState or not hum or hum.Health <= 0 then
+        fall_state_restore()
+        return
+    end
+    if fall_hum ~= hum then
+        fall_state_restore()
+        fall_hum = hum
+    end
+    if hum:GetStateEnabled(Enum.HumanoidStateType.Freefall) then
+        hum:SetStateEnabled(Enum.HumanoidStateType.Freefall, false)
+    end
+end
+
+connect(RunService.Heartbeat, function()
+    pcall(no_fall_state_step)
 end)
 
 -- ===== auto sprint =====
@@ -1821,6 +2008,464 @@ fire_hold_probe = function()
     return ok and result == true
 end
 
+-- ===== gun mods =====
+-- See the probes block above for what is touched. One step runs at 10 Hz (config, live settings, TooFast wrapper,
+-- status text); the infinite mag top-up runs every Heartbeat because a fast gun spends several rounds per 100 ms.
+-- Sway and draw/ready timing are plain module Settings tables, scaled from saved originals like the Config keys.
+-- Live settings are found through the upvalues of ACS_Framework's global Shoot (the same getsenv path force auto uses);
+-- when that fails, one getgc scan for a non-frozen table with Type "Gun" and the equipped tool's name is the fallback and
+-- is accepted only when exactly one table matches. getgenv().RHD_SA_DEBUG = true prints what was found.
+local GM_LIVE_KEYS = {
+    "MinSpread", "MaxSpread", "AimInaccuracyStepAmount", "WalkMult",
+    "ShootRate", "adsTime", "FireModes",
+}
+local GM_SWAY_PATHS = { { "BreathRested" }, { "WanderRested" }, { "BreathAimed" } }
+local GM_TIMING_PATHS = { { "Pace" }, { "Ready", "Up" }, { "Ready", "Down" }, { "Run", "Into" }, { "Run", "Out" } }
+local GM_RECOIL_KEYS = { "CameraRecoilScale", "GunRecoilScale", "CameraShake", "CameraJolt", "RumbleAngle" }
+local GM_UNSET = {}
+
+local function gm_dbg(msg)
+    legit_dbg("gun mods", msg)
+end
+
+local function gm_warn_once(key, msg)
+    if not GM.warned[key] then
+        GM.warned[key] = true
+        warn_msg(msg)
+    end
+end
+
+local function gm_deep_copy(v)
+    if type(v) ~= "table" then
+        return v
+    end
+    local out = {}
+    for k, x in pairs(v) do
+        out[k] = gm_deep_copy(x)
+    end
+    return out
+end
+
+local function gm_same(a, b)
+    if a == b then
+        return true
+    end
+    if type(a) ~= "table" or type(b) ~= "table" then
+        return false
+    end
+    for k, v in pairs(a) do
+        if not gm_same(v, b[k]) then
+            return false
+        end
+    end
+    for k in pairs(b) do
+        if a[k] == nil then
+            return false
+        end
+    end
+    return true
+end
+
+local function gm_equipped_tool()
+    local char = LocalPlayer.Character
+    return char and char:FindFirstChildOfClass("Tool")
+end
+
+-- the copy ACS_Framework works on: a plain (not frozen) table named after the tool, so the frozen ACS_Settings module
+-- table itself never matches
+local function gm_is_live(t, tool)
+    return type(t) == "table"
+        and not table.isfrozen(t)
+        and rawget(t, "Type") == "Gun"
+        and rawget(t, "gunName") == tool.Name
+        and type(rawget(t, "ShootRate")) == "number"
+end
+
+-- first number of the HUD ammo label "mag / reserve", the same label force auto reads
+local function gm_hud_mag()
+    local player_gui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local status = player_gui and player_gui:FindFirstChild("StatusUI")
+    local gun_hud = status and status:FindFirstChild("GunHUD")
+    local label = gun_hud and gun_hud:FindFirstChild("SAText")
+    if not label or not label:IsA("TextLabel") then
+        return nil
+    end
+    return tonumber(string.match(label.Text, "^%s*(%d+)"))
+end
+
+-- returns live table, environment, Shoot, ammo upvalue index (any may be nil)
+local function gm_resolve(tool)
+    local env = type(genv.getsenv) == "function" and force_auto_env() or nil
+    local shoot = env and env.Shoot
+    if type(shoot) ~= "function" or type(GM_UP_GET) ~= "function" then
+        return nil, env, nil, nil
+    end
+    local ok, ups = pcall(GM_UP_GET, shoot)
+    if not ok or type(ups) ~= "table" then
+        return nil, env, nil, nil
+    end
+    local live, numeric = nil, {}
+    for idx, value in pairs(ups) do
+        if gm_is_live(value, tool) then
+            live = value
+        elseif type(value) == "number" then
+            numeric[#numeric + 1] = idx
+        end
+    end
+    if not live then
+        return nil, env, shoot, nil
+    end
+    -- the mag counter is the numeric upvalue that equals the HUD mag count; unique match only
+    local ammo_idx
+    local mag = gm_hud_mag()
+    if mag then
+        local hits = {}
+        for _, idx in ipairs(numeric) do
+            if ups[idx] == mag then
+                hits[#hits + 1] = idx
+            end
+        end
+        if #hits == 1 then
+            ammo_idx = hits[1]
+        end
+    end
+    return live, env, shoot, ammo_idx
+end
+
+local function gm_scan_gc(tool)
+    local ok, list = pcall(genv.getgc, true)
+    if not ok or type(list) ~= "table" then
+        return nil
+    end
+    local found, count = nil, 0
+    for _, t in ipairs(list) do
+        if gm_is_live(t, tool) then
+            found = t
+            count = count + 1
+        end
+    end
+    if count == 1 then
+        return found
+    end
+    gm_dbg("getgc found " .. count .. " candidate tables for " .. tool.Name .. ", needs exactly 1")
+    return nil
+end
+
+local function gm_snapshot(live)
+    local saved = {}
+    for _, key in ipairs(GM_LIVE_KEYS) do
+        local v = rawget(live, key)
+        saved[key] = v == nil and GM_UNSET or gm_deep_copy(v)
+    end
+    return saved
+end
+
+-- what each live key should hold right now, from the snapshot; keys not listed get their original back
+local function gm_wanted(live, saved)
+    local function orig(key)
+        local v = saved[key]
+        if v == GM_UNSET then
+            return nil
+        end
+        return v
+    end
+    local want = {}
+    if Cfg.NoSpread then
+        want.MinSpread, want.MaxSpread, want.AimInaccuracyStepAmount, want.WalkMult = 0, 0, 0, 0
+    end
+    if Cfg.RapidFire and type(orig("ShootRate")) == "number" then
+        want.ShootRate = orig("ShootRate") * Cfg.FireRateMul
+    end
+    if Cfg.FastAds and type(orig("adsTime")) == "number" then
+        want.adsTime = orig("adsTime") * Cfg.AdsTimeMul
+    end
+    -- the V key cycles through the modes the table lists (ACS_Framework ChangeFiremode); bolt and pump guns (ShootType 4, 5) are left alone
+    local shoot_type = rawget(live, "ShootType")
+    if Cfg.UnlockAuto and type(orig("FireModes")) == "table" and (shoot_type == 1 or shoot_type == 2 or shoot_type == 3) then
+        local modes = gm_deep_copy(orig("FireModes"))
+        modes.Auto = true
+        modes.ChangeFiremode = true
+        want.FireModes = modes
+    end
+    return want
+end
+
+-- true when something was written
+local function gm_sync_live(live, saved)
+    local want = gm_wanted(live, saved)
+    local wrote = false
+    for _, key in ipairs(GM_LIVE_KEYS) do
+        local target = want[key]
+        if target == nil and saved[key] ~= GM_UNSET then
+            target = saved[key]
+        end
+        local current = rawget(live, key)
+        if not gm_same(current, target) then
+            rawset(live, key, gm_deep_copy(target))
+            wrote = true
+        end
+    end
+    return wrote
+end
+
+-- HitStats() builds its table from the live settings once and reuses it while HitStatsCache.Of is the same table;
+-- clearing Of makes the next hit rebuild it from the current values
+local function gm_invalidate_hit_stats()
+    local env = GM.env
+    local cache = env and env.HitStatsCache
+    if type(cache) == "table" then
+        cache.Of = nil
+    end
+end
+
+local function gm_wants_live()
+    return Cfg.NoSpread or Cfg.RapidFire or Cfg.FastAds or Cfg.UnlockAuto or Cfg.InfAmmo
+end
+
+local function gm_config_step()
+    local cfg = GM.config
+    if not cfg then
+        return
+    end
+    local keep = Cfg.NoRecoil and Cfg.RecoilKeep or nil
+    if keep == nil and next(GM.config_saved) == nil then
+        return
+    end
+    if not gm_make_writable(cfg) then
+        if keep ~= nil then
+            gm_warn_once("config", "gun mods: could not unfreeze the ACS Config table, no recoil stays off")
+        end
+        return
+    end
+    for _, key in ipairs(GM_RECOIL_KEYS) do
+        local saved = GM.config_saved[key]
+        if keep ~= nil then
+            if saved == nil then
+                local current = rawget(cfg, key)
+                if type(current) == "number" then
+                    saved = current
+                    GM.config_saved[key] = current
+                end
+            end
+            if saved ~= nil then
+                local value = saved * keep
+                if rawget(cfg, key) ~= value then
+                    cfg[key] = value
+                end
+            end
+        elseif saved ~= nil then
+            cfg[key] = saved
+            GM.config_saved[key] = nil
+        end
+    end
+end
+
+-- GunControl functions are looked up through the module table at call time, so a replaced field takes effect at once
+local function gm_wrap_step(name, enabled)
+    local mod = GM.gunctl
+    if not mod or GM.wraps[name] or not enabled() then
+        return
+    end
+    if not gm_make_writable(mod) then
+        gm_warn_once("wrap_" .. name, "gun mods: could not unfreeze GunControl, " .. name .. " mods stay off")
+        return
+    end
+    local original = mod[name]
+    if type(original) ~= "function" then
+        return
+    end
+    local function wrap(...)
+        if GM.active and enabled() then
+            return false
+        end
+        return original(...)
+    end
+    GM.wraps[name] = { orig = original, wrap = wrap }
+    mod[name] = wrap
+end
+
+-- scale the numbers at `paths` inside `settings` by `mul` from their saved originals; mul = nil puts the originals back
+local function gm_scale_settings(settings, paths, saved, mul, label)
+    for _, path in ipairs(paths) do
+        local holder = settings
+        for i = 1, #path - 1 do
+            holder = type(holder) == "table" and holder[path[i]] or nil
+        end
+        local key = path[#path]
+        local id = table.concat(path, ".")
+        if type(holder) == "table" then
+            local original = saved[id]
+            if mul ~= nil and original == nil and type(rawget(holder, key)) == "number" then
+                original = rawget(holder, key)
+                saved[id] = original
+            end
+            local target = (mul ~= nil and original ~= nil) and original * mul or original
+            if target ~= nil and rawget(holder, key) ~= target then
+                if gm_make_writable(holder) then
+                    holder[key] = target
+                else
+                    gm_warn_once("settings_" .. label, "gun mods: could not unfreeze " .. label .. " settings")
+                    return
+                end
+            end
+            if mul == nil then
+                saved[id] = nil
+            end
+        end
+    end
+end
+
+local function gm_settings_step()
+    if GM.sway and (Cfg.NoSway or next(GM.sway_saved) ~= nil) then
+        gm_scale_settings(GM.sway.Settings, GM_SWAY_PATHS, GM.sway_saved, Cfg.NoSway and Cfg.SwayKeep or nil, "GunSway")
+    end
+    if GM.timing and (Cfg.FastDraw or next(GM.timing_saved) ~= nil) then
+        gm_scale_settings(GM.timing.Settings, GM_TIMING_PATHS, GM.timing_saved, Cfg.FastDraw and Cfg.DrawTimeMul or nil, "TransitionTiming")
+    end
+end
+
+local function gm_live_step(now)
+    local tool = gm_equipped_tool()
+    if tool ~= GM.tool then
+        GM.tool, GM.live, GM.env, GM.ammo_fn, GM.ammo_idx, GM.gc_tries = tool, nil, nil, nil, nil, 0
+    end
+    local note = "Gun mods: no gun equipped"
+    if tool then
+        note = "Gun mods: " .. tool.Name .. " (not resolved yet)"
+        if gm_wants_live() then
+            local live, env, shoot, ammo_idx = gm_resolve(tool)
+            if not live and GM.gc_tries < 4 and now >= GM.gc_next and type(genv.getgc) == "function" then
+                GM.gc_next = now + 1.5
+                GM.gc_tries = GM.gc_tries + 1
+                live = gm_scan_gc(tool)
+            end
+            if live ~= GM.live then
+                GM.live, GM.ammo_idx = live, nil
+                gm_dbg("live settings " .. (live and ("found for " .. tool.Name) or "lost"))
+            end
+            if env then
+                GM.env = env
+            end
+            if live then
+                if shoot then
+                    GM.ammo_fn = shoot
+                end
+                if ammo_idx and not GM.ammo_idx then
+                    GM.ammo_idx = ammo_idx
+                    gm_dbg("mag counter is upvalue " .. ammo_idx .. " of Shoot (HUD mag matched)")
+                end
+            end
+        end
+        if GM.live then
+            note = "Gun mods: " .. tool.Name .. " ok"
+            if Cfg.InfAmmo then
+                note = note .. (GM.ammo_idx and ", mag counter matched" or ", mag counter NOT matched (infinite mag idle)")
+            end
+        elseif gm_wants_live() then
+            note = "Gun mods: " .. tool.Name .. ", live settings not found"
+        else
+            note = "Gun mods: " .. tool.Name .. ", no live mod enabled"
+        end
+    end
+    if GM.live and not GM.live_saved[GM.live] then
+        GM.live_saved[GM.live] = gm_snapshot(GM.live)
+    end
+    local wrote = false
+    for live, saved in pairs(GM.live_saved) do
+        if gm_sync_live(live, saved) then
+            wrote = true
+        end
+    end
+    if wrote then
+        gm_invalidate_hit_stats()
+    end
+    if GM.text ~= note then
+        GM.text = note
+        set_ui_text("gm", GM.label, note)
+    end
+end
+
+local function gm_ammo_step(now)
+    if not Cfg.InfAmmo or not GM.ammo_idx or not GM.ammo_fn or not GM.live then
+        return
+    end
+    local ok, ups = pcall(GM_UP_GET, GM.ammo_fn)
+    if not ok or type(ups) ~= "table" then
+        return
+    end
+    local current = ups[GM.ammo_idx]
+    local mag = rawget(GM.live, "Ammo")
+    -- plausibility: a real mag counter is a whole number from 0 to the mag size (+1 with a round in the chamber)
+    if type(current) ~= "number" or type(mag) ~= "number" or current ~= current or current < 0 or current > mag + 1 then
+        gm_warn_once("ammo", "gun mods: the matched upvalue no longer looks like the mag counter, infinite mag stopped")
+        GM.ammo_idx = nil
+        return
+    end
+    if current < mag then
+        pcall(GM_UP_SET, GM.ammo_fn, GM.ammo_idx, mag)
+        local env = GM.env
+        if env and type(env.UpdateGui) == "function" and now - GM.hud_at > 0.25 then
+            GM.hud_at = now
+            pcall(env.UpdateGui)
+        end
+    end
+end
+
+local function gm_restore()
+    GM.active = false
+    local cfg = GM.config
+    if cfg and next(GM.config_saved) ~= nil and gm_make_writable(cfg) then
+        for key, value in pairs(GM.config_saved) do
+            cfg[key] = value
+        end
+        table.clear(GM.config_saved)
+    end
+    local wrote = false
+    for live, saved in pairs(GM.live_saved) do
+        for _, key in ipairs(GM_LIVE_KEYS) do
+            local original = saved[key]
+            if original == GM_UNSET then
+                original = nil
+            end
+            if not gm_same(rawget(live, key), original) then
+                rawset(live, key, gm_deep_copy(original))
+                wrote = true
+            end
+        end
+    end
+    if wrote then
+        gm_invalidate_hit_stats()
+    end
+    local mod = GM.gunctl
+    if mod then
+        for name, w in pairs(GM.wraps) do
+            if mod[name] == w.wrap then
+                mod[name] = w.orig
+            end
+        end
+    end
+    if GM.sway then
+        gm_scale_settings(GM.sway.Settings, GM_SWAY_PATHS, GM.sway_saved, nil, "GunSway")
+    end
+    if GM.timing then
+        gm_scale_settings(GM.timing.Settings, GM_TIMING_PATHS, GM.timing_saved, nil, "TransitionTiming")
+    end
+end
+
+connect(RunService.Heartbeat, function()
+    local now = os.clock()
+    pcall(gm_ammo_step, now)
+    if now < GM.next_tick then
+        return
+    end
+    GM.next_tick = now + 0.1
+    pcall(gm_config_step)
+    pcall(gm_wrap_step, "TooFast", function() return Cfg.FireWhileRunning end)
+    pcall(gm_wrap_step, "Airborne", function() return Cfg.NoAirLimits end)
+    pcall(gm_settings_step)
+    pcall(gm_live_step, now)
+end)
+
 -- ===== main loop and teardown =====
 local unloaded = false
 local function unload()
@@ -1828,6 +2473,8 @@ local function unload()
         return
     end
     unloaded = true
+    pcall(gm_restore)
+    pcall(fall_state_restore)
     pcall(RunService.UnbindFromRenderStep, RunService, AIM_BIND)
     if genv.RHD_SA_HANDLER == on_raycast then
         genv.RHD_SA_HANDLER = nil
@@ -1873,4 +2520,4 @@ connect(RunService.RenderStepped, function()
 end)
 
 refresh_ui()
-print("[RHD-SA] loaded. Rayfield menu: K on keyboard, the SA button on touch. Aimbot and auto sprint are OFF by default, enable them in the menu.")
+print("[RHD-SA] loaded. Rayfield menu: K on keyboard, the SA button on touch. Aimbot, auto sprint and all gun mods are OFF by default, enable them in the menu.")
