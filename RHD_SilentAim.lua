@@ -1,4 +1,4 @@
--- Realistic Home Defense | silent aim + camera aimbot + legit aim humanizer + chams with name tags + auto sprint + no fall damage + gun mods + touch layout editor | Luau, Roblox executor (Rayfield UI) | ACS framework as dumped, place_version 4916
+-- Realistic Home Defense | silent aim + camera aimbot + legit aim humanizer + chams with name tags + auto sprint + no fall damage + gun mods + touch layout editor | Luau, Roblox executor (RHD UI) | ACS framework as dumped, place_version 4916
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -165,27 +165,769 @@ for _, api in ipairs({ "hookmetamethod", "getnamecallmethod", "checkcaller", "ne
     end
 end
 
--- ===== Rayfield =====
--- Loaded before anything gets hooked, so a failed download leaves the game untouched.
-local RAYFIELD_URL = "https://sirius.menu/rayfield"
-local function load_rayfield()
-    if type(loadstring) ~= "function" then
-        warn_msg("executor has no loadstring, cannot load Rayfield")
-        return nil
+-- ===== RHD UI =====
+-- The menu is built here, no download. Look and layout come from RHD_UI.lua (dark window, blue accent, drag bar with - and X,
+-- footer with timezone and @name, round "pill" button while minimized, button on the right edge). Method names match what the
+-- menu code needs: CreateWindow / CreateTab / CreateSection / CreateToggle / CreateSlider / CreateDropdown / CreateLabel /
+-- CreateButton, plus CreateProfile (avatar card) and CreateLockButton (side button). Element:Set(value, silent) updates the
+-- visuals and runs the callback unless silent is true. Creating an element never runs its callback.
+local function create_ui_lib()
+    local TweenService = game:GetService("TweenService")
+
+    local COLOR = {
+        window = Color3.fromRGB(11, 13, 19),
+        window_stroke = Color3.fromRGB(40, 54, 84),
+        bar = Color3.fromRGB(15, 18, 26),
+        row = Color3.fromRGB(23, 28, 40),
+        card = Color3.fromRGB(18, 22, 32),
+        footer = Color3.fromRGB(13, 16, 23),
+        off = Color3.fromRGB(36, 43, 58),
+        on = Color3.fromRGB(34, 78, 196),
+        accent = Color3.fromRGB(122, 166, 255),
+        edge = Color3.fromRGB(64, 118, 240),
+        text = Color3.fromRGB(236, 241, 250),
+        dim = Color3.fromRGB(138, 150, 174),
+        close = Color3.fromRGB(235, 86, 98),
+    }
+    local WINDOW_SIZE = Vector2.new(520, 340)
+
+    local function make(class, props, parent)
+        local inst = Instance.new(class)
+        for k, v in pairs(props) do
+            inst[k] = v
+        end
+        inst.Parent = parent
+        return inst
     end
-    local ok, lib = pcall(function()
-        return loadstring(game:HttpGet(RAYFIELD_URL))()
-    end)
-    if not ok or type(lib) ~= "table" or type(lib.CreateWindow) ~= "function" then
-        warn_msg("could not load Rayfield from " .. RAYFIELD_URL .. " (" .. tostring(lib) .. ")")
-        return nil
+
+    local function round(radius, parent)
+        return make("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
     end
-    return lib
+
+    local function pad(top, bottom, left, right, parent)
+        return make("UIPadding", {
+            PaddingTop = UDim.new(0, top),
+            PaddingBottom = UDim.new(0, bottom),
+            PaddingLeft = UDim.new(0, left),
+            PaddingRight = UDim.new(0, right),
+        }, parent)
+    end
+
+    local function tween(inst, seconds, props)
+        TweenService:Create(inst, TweenInfo.new(seconds), props):Play()
+    end
+
+    local function run_callback(fn, ...)
+        if type(fn) ~= "function" then
+            return
+        end
+        local ok, err = pcall(fn, ...)
+        if not ok then
+            warn_msg("menu callback failed: " .. tostring(err))
+        end
+    end
+
+    local function decimals_of(step)
+        local d = 0
+        while d < 3 and math.abs(step * 10 ^ d - math.floor(step * 10 ^ d + 0.5)) > 1e-6 do
+            d = d + 1
+        end
+        return d
+    end
+
+    local function snap(value, lo, hi, step, dec)
+        local snapped = math.clamp(lo + math.floor((value - lo) / step + 0.5) * step, lo, hi)
+        return tonumber(string.format("%." .. dec .. "f", snapped)) or snapped
+    end
+
+    local function pick_parent()
+        local ok, hui = pcall(function()
+            return gethui and gethui() or nil
+        end)
+        if ok and typeof(hui) == "Instance" then
+            return hui
+        end
+        local ok_core = pcall(function()
+            return CoreGui.Name
+        end)
+        return ok_core and CoreGui or LocalPlayer:WaitForChild("PlayerGui")
+    end
+
+    local Lib = {}
+    local current = nil -- { sg, conns, set_open }
+
+    function Lib:CreateWindow(opts)
+        opts = opts or {}
+        if current then
+            Lib:Destroy()
+        end
+        if genv.RHD_SA_UI then
+            pcall(function()
+                genv.RHD_SA_UI:Destroy()
+            end)
+            genv.RHD_SA_UI = nil
+        end
+
+        local conns = {}
+        local function connect(signal, fn)
+            local c = signal:Connect(fn)
+            conns[#conns + 1] = c
+            return c
+        end
+
+        local sg = make("ScreenGui", {
+            Name = "RHD_SA_Menu",
+            ResetOnSpawn = false,
+            IgnoreGuiInset = true,
+            DisplayOrder = 1000,
+            ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        }, nil)
+        -- same reason as the overlay gui: a notch inset would shift what InputObject.Position is measured against
+        pcall(function()
+            sg.ScreenInsets = Enum.ScreenInsets.None
+        end)
+        sg.Parent = pick_parent()
+        genv.RHD_SA_UI = sg
+
+        -- window
+        local win = make("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.fromScale(0.5, 0.5),
+            Size = UDim2.fromOffset(WINDOW_SIZE.X, WINDOW_SIZE.Y),
+            BackgroundColor3 = COLOR.window,
+            BorderSizePixel = 0,
+            Active = true,
+        }, sg)
+        round(10, win)
+        make("UIStroke", { Color = COLOR.window_stroke, Thickness = 1.2 }, win)
+
+        local top = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 42),
+            BackgroundColor3 = COLOR.bar,
+            BorderSizePixel = 0,
+        }, win)
+        round(10, top)
+
+        make("TextLabel", {
+            Size = UDim2.new(1, -90, 1, 0),
+            Position = UDim2.fromOffset(14, 0),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.GothamBold,
+            TextSize = 13,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextColor3 = COLOR.text,
+            Text = tostring(opts.Name or ""),
+        }, top)
+
+        local minb = make("TextButton", {
+            Size = UDim2.fromOffset(26, 24),
+            Position = UDim2.new(1, -64, 0.5, -12),
+            BackgroundColor3 = COLOR.row,
+            Font = Enum.Font.GothamBold,
+            TextSize = 14,
+            TextColor3 = COLOR.text,
+            Text = "-",
+        }, top)
+        round(6, minb)
+
+        local clsb = make("TextButton", {
+            Size = UDim2.fromOffset(26, 24),
+            Position = UDim2.new(1, -34, 0.5, -12),
+            BackgroundColor3 = COLOR.row,
+            Font = Enum.Font.GothamBold,
+            TextSize = 12,
+            TextColor3 = COLOR.close,
+            Text = "X",
+        }, top)
+        round(6, clsb)
+
+        local tab_strip = make("Frame", {
+            Position = UDim2.fromOffset(10, 48),
+            Size = UDim2.new(1, -20, 0, 26),
+            BackgroundTransparency = 1,
+        }, win)
+        make("UIListLayout", {
+            FillDirection = Enum.FillDirection.Horizontal,
+            Padding = UDim.new(0, 6),
+            SortOrder = Enum.SortOrder.LayoutOrder,
+        }, tab_strip)
+
+        -- footer
+        local foot = make("Frame", {
+            Size = UDim2.new(1, 0, 0, 22),
+            Position = UDim2.new(0, 0, 1, -22),
+            BackgroundColor3 = COLOR.footer,
+            BorderSizePixel = 0,
+        }, win)
+        round(10, foot)
+        make("TextLabel", {
+            Size = UDim2.new(0.55, -10, 1, 0),
+            Position = UDim2.fromOffset(10, 0),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.GothamMedium,
+            TextSize = 10,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextColor3 = COLOR.dim,
+            Text = os.date("%Z") or "UTC",
+        }, foot)
+        make("TextLabel", {
+            Size = UDim2.new(0.45, -10, 1, 0),
+            Position = UDim2.new(0.55, 0, 0, 0),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.GothamBold,
+            TextSize = 10,
+            TextXAlignment = Enum.TextXAlignment.Right,
+            TextColor3 = COLOR.accent,
+            Text = "@" .. LocalPlayer.Name,
+        }, foot)
+
+        -- pill: shown instead of the window while it is minimized
+        local pill = make("TextButton", {
+            Size = UDim2.fromOffset(96, 34),
+            Position = UDim2.new(0, 14, 0.5, -17),
+            BackgroundColor3 = COLOR.bar,
+            Font = Enum.Font.GothamBold,
+            TextSize = 12,
+            TextColor3 = COLOR.text,
+            Text = tostring(opts.PillText or opts.Name or ""),
+            Visible = false,
+        }, sg)
+        round(17, pill)
+        make("UIStroke", { Color = COLOR.edge, Thickness = 1.4 }, pill)
+
+        local function set_open(open)
+            win.Visible = open
+            pill.Visible = not open
+        end
+        minb.MouseButton1Click:Connect(function()
+            set_open(false)
+        end)
+        pill.MouseButton1Click:Connect(function()
+            set_open(true)
+        end)
+        clsb.MouseButton1Click:Connect(function()
+            if opts.OnClose then
+                run_callback(opts.OnClose)
+            else
+                Lib:Destroy()
+            end
+        end)
+
+        local ok_key, toggle_key = pcall(function()
+            return Enum.KeyCode[opts.ToggleUIKeybind or "K"]
+        end)
+        if not ok_key or toggle_key == nil then
+            toggle_key = Enum.KeyCode.K
+        end
+        connect(UserInputService.InputBegan, function(input, processed)
+            if not processed and input.KeyCode == toggle_key then
+                set_open(not win.Visible)
+            end
+        end)
+
+        -- drag: the window by its bar, a slider by its track (one active drag at a time)
+        local drag_from, drag_pos = nil, nil
+        local slider_drag = nil -- { apply = function(x), release = function() }
+        top.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                drag_from, drag_pos = input.Position, win.Position
+            end
+        end)
+        connect(UserInputService.InputChanged, function(input)
+            if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then
+                return
+            end
+            if slider_drag then
+                slider_drag.apply(input.Position.X)
+            elseif drag_from then
+                local d = input.Position - drag_from
+                win.Position = UDim2.new(drag_pos.X.Scale, drag_pos.X.Offset + d.X, drag_pos.Y.Scale, drag_pos.Y.Offset + d.Y)
+            end
+        end)
+        connect(UserInputService.InputEnded, function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                drag_from = nil
+                if slider_drag then
+                    local d = slider_drag
+                    slider_drag = nil
+                    d.release()
+                end
+            end
+        end)
+
+        current = { sg = sg, conns = conns, set_open = set_open }
+
+        local Window = {}
+        local tabs = {}
+
+        local function select_tab(entry)
+            for _, t in ipairs(tabs) do
+                local active = t == entry
+                t.page.Visible = active
+                tween(t.button, 0.14, {
+                    BackgroundColor3 = active and COLOR.on or COLOR.row,
+                    TextColor3 = active and COLOR.text or COLOR.dim,
+                })
+            end
+        end
+
+        function Window:CreateTab(name)
+            local Tab = {}
+            local button = make("TextButton", {
+                AutomaticSize = Enum.AutomaticSize.X,
+                Size = UDim2.new(0, 0, 1, 0),
+                BackgroundColor3 = COLOR.row,
+                Font = Enum.Font.GothamBold,
+                TextSize = 11,
+                TextColor3 = COLOR.dim,
+                Text = tostring(name),
+                LayoutOrder = #tabs + 1,
+            }, tab_strip)
+            round(6, button)
+            pad(0, 0, 12, 12, button)
+
+            local page = make("ScrollingFrame", {
+                Position = UDim2.fromOffset(10, 80),
+                Size = UDim2.new(1, -20, 1, -110),
+                BackgroundTransparency = 1,
+                BorderSizePixel = 0,
+                ScrollBarThickness = 2,
+                ScrollBarImageColor3 = COLOR.edge,
+                AutomaticCanvasSize = Enum.AutomaticSize.Y,
+                CanvasSize = UDim2.new(),
+                Visible = false,
+            }, win)
+            make("UIListLayout", { Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+
+            local entry = { button = button, page = page }
+            tabs[#tabs + 1] = entry
+            button.MouseButton1Click:Connect(function()
+                select_tab(entry)
+            end)
+            if #tabs == 1 then
+                select_tab(entry)
+            end
+
+            local order = 0
+            local function next_order()
+                order = order + 1
+                return order
+            end
+            local function row_frame(height, color)
+                local row = make("Frame", {
+                    Size = UDim2.new(1, -4, 0, height),
+                    BackgroundColor3 = color or COLOR.row,
+                    BorderSizePixel = 0,
+                    LayoutOrder = next_order(),
+                }, page)
+                round(6, row)
+                return row
+            end
+            local function row_label(row, text)
+                return make("TextLabel", {
+                    Size = UDim2.new(1, -60, 1, 0),
+                    Position = UDim2.fromOffset(10, 0),
+                    BackgroundTransparency = 1,
+                    Font = Enum.Font.Gotham,
+                    TextSize = 11,
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                    TextColor3 = COLOR.text,
+                    Text = tostring(text),
+                }, row)
+            end
+
+            function Tab:CreateSection(text)
+                make("TextLabel", {
+                    Size = UDim2.new(1, -4, 0, 16),
+                    BackgroundTransparency = 1,
+                    Font = Enum.Font.GothamBold,
+                    TextSize = 10,
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                    TextColor3 = COLOR.accent,
+                    Text = string.upper(tostring(text)),
+                    LayoutOrder = next_order(),
+                }, page)
+            end
+
+            function Tab:CreateProfile()
+                local card = row_frame(54, COLOR.card)
+                local avatar = make("ImageLabel", {
+                    Size = UDim2.fromOffset(40, 40),
+                    Position = UDim2.fromOffset(7, 7),
+                    BackgroundColor3 = COLOR.window,
+                    Image = string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150", LocalPlayer.UserId),
+                }, card)
+                round(999, avatar)
+                make("TextLabel", {
+                    Size = UDim2.new(1, -56, 1, 0),
+                    Position = UDim2.fromOffset(54, 0),
+                    BackgroundTransparency = 1,
+                    Font = Enum.Font.GothamBold,
+                    TextSize = 12,
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                    TextColor3 = COLOR.text,
+                    Text = LocalPlayer.DisplayName .. "  (@" .. LocalPlayer.Name .. ")",
+                }, card)
+            end
+
+            function Tab:CreateToggle(o)
+                local row = row_frame(32)
+                row_label(row, o.Name)
+                local sw = make("TextButton", {
+                    Size = UDim2.fromOffset(38, 20),
+                    Position = UDim2.new(1, -46, 0.5, -10),
+                    BackgroundColor3 = COLOR.off,
+                    Text = "",
+                }, row)
+                round(999, sw)
+                local knob = make("Frame", {
+                    Size = UDim2.fromOffset(16, 16),
+                    Position = UDim2.fromOffset(2, 2),
+                    BackgroundColor3 = COLOR.text,
+                    BorderSizePixel = 0,
+                }, sw)
+                round(999, knob)
+
+                local element = { Value = false }
+                local function paint(animate)
+                    local props_sw = { BackgroundColor3 = element.Value and COLOR.on or COLOR.off }
+                    local props_knob = { Position = element.Value and UDim2.new(1, -18, 0.5, -8) or UDim2.fromOffset(2, 2) }
+                    if animate then
+                        tween(sw, 0.14, props_sw)
+                        tween(knob, 0.14, props_knob)
+                    else
+                        sw.BackgroundColor3 = props_sw.BackgroundColor3
+                        knob.Position = props_knob.Position
+                    end
+                end
+                function element:Set(value, silent)
+                    element.Value = value == true
+                    paint(true)
+                    if not silent then
+                        run_callback(o.Callback, element.Value)
+                    end
+                end
+                sw.MouseButton1Click:Connect(function()
+                    element:Set(not element.Value)
+                end)
+                element.Value = o.CurrentValue == true
+                paint(false)
+                return element
+            end
+
+            function Tab:CreateSlider(o)
+                local lo, hi = o.Range[1], o.Range[2]
+                local step = o.Increment or 1
+                local dec = decimals_of(step)
+                local suffix = o.Suffix or ""
+
+                local row = row_frame(46)
+                make("TextLabel", {
+                    Size = UDim2.new(1, -110, 0, 20),
+                    Position = UDim2.fromOffset(10, 4),
+                    BackgroundTransparency = 1,
+                    Font = Enum.Font.Gotham,
+                    TextSize = 11,
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                    TextColor3 = COLOR.text,
+                    Text = tostring(o.Name),
+                }, row)
+                local value_label = make("TextLabel", {
+                    Size = UDim2.fromOffset(96, 20),
+                    Position = UDim2.new(1, -106, 0, 4),
+                    BackgroundTransparency = 1,
+                    Font = Enum.Font.GothamBold,
+                    TextSize = 11,
+                    TextXAlignment = Enum.TextXAlignment.Right,
+                    TextColor3 = COLOR.accent,
+                    Text = "",
+                }, row)
+                -- tall transparent hit area so a finger can grab the thin track
+                local hit = make("TextButton", {
+                    Size = UDim2.new(1, -20, 0, 18),
+                    Position = UDim2.fromOffset(10, 25),
+                    BackgroundTransparency = 1,
+                    Text = "",
+                    AutoButtonColor = false,
+                }, row)
+                local track = make("Frame", {
+                    Size = UDim2.new(1, 0, 0, 4),
+                    Position = UDim2.fromOffset(0, 7),
+                    BackgroundColor3 = COLOR.off,
+                    BorderSizePixel = 0,
+                }, hit)
+                round(999, track)
+                local fill = make("Frame", {
+                    Size = UDim2.fromScale(0, 1),
+                    BackgroundColor3 = COLOR.on,
+                    BorderSizePixel = 0,
+                }, track)
+                round(999, fill)
+                local knob = make("Frame", {
+                    AnchorPoint = Vector2.new(0.5, 0.5),
+                    Size = UDim2.fromOffset(12, 12),
+                    Position = UDim2.fromScale(0, 0.5),
+                    BackgroundColor3 = COLOR.text,
+                    BorderSizePixel = 0,
+                }, track)
+                round(999, knob)
+
+                local element = { Value = lo }
+                local function paint()
+                    local ratio = hi > lo and math.clamp((element.Value - lo) / (hi - lo), 0, 1) or 0
+                    fill.Size = UDim2.fromScale(ratio, 1)
+                    knob.Position = UDim2.fromScale(ratio, 0.5)
+                    local text = string.format("%." .. dec .. "f", element.Value)
+                    if suffix == "%" then
+                        text = text .. "%"
+                    elseif suffix ~= "" then
+                        text = text .. " " .. suffix
+                    end
+                    value_label.Text = text
+                end
+                function element:Set(value, silent)
+                    if type(value) ~= "number" or value ~= value then
+                        return
+                    end
+                    local snapped = snap(value, lo, hi, step, dec)
+                    local changed = snapped ~= element.Value
+                    element.Value = snapped
+                    paint()
+                    if changed and not silent then
+                        run_callback(o.Callback, snapped)
+                    end
+                end
+
+                hit.InputBegan:Connect(function(input)
+                    if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then
+                        return
+                    end
+                    local function apply(x)
+                        local width = math.max(track.AbsoluteSize.X, 1)
+                        local ratio = math.clamp((x - track.AbsolutePosition.X) / width, 0, 1)
+                        element:Set(lo + ratio * (hi - lo))
+                    end
+                    page.ScrollingEnabled = false
+                    slider_drag = {
+                        apply = apply,
+                        release = function()
+                            page.ScrollingEnabled = true
+                        end,
+                    }
+                    apply(input.Position.X)
+                end)
+
+                element.Value = snap(type(o.CurrentValue) == "number" and o.CurrentValue or lo, lo, hi, step, dec)
+                paint()
+                return element
+            end
+
+            function Tab:CreateDropdown(o)
+                local container = make("Frame", {
+                    Size = UDim2.new(1, -4, 0, 32),
+                    AutomaticSize = Enum.AutomaticSize.Y,
+                    BackgroundTransparency = 1,
+                    BorderSizePixel = 0,
+                    LayoutOrder = next_order(),
+                }, page)
+                make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, container)
+
+                local header = make("Frame", {
+                    Size = UDim2.new(1, 0, 0, 32),
+                    BackgroundColor3 = COLOR.row,
+                    BorderSizePixel = 0,
+                    LayoutOrder = 1,
+                }, container)
+                round(6, header)
+                row_label(header, o.Name)
+                local field = make("TextButton", {
+                    Size = UDim2.fromOffset(120, 22),
+                    Position = UDim2.new(1, -130, 0.5, -11),
+                    BackgroundColor3 = COLOR.off,
+                    Font = Enum.Font.GothamBold,
+                    TextSize = 11,
+                    TextColor3 = COLOR.text,
+                    Text = "",
+                }, header)
+                round(6, field)
+
+                local options_frame = make("Frame", {
+                    Size = UDim2.new(1, 0, 0, 0),
+                    AutomaticSize = Enum.AutomaticSize.Y,
+                    BackgroundColor3 = COLOR.card,
+                    BorderSizePixel = 0,
+                    Visible = false,
+                    LayoutOrder = 2,
+                }, container)
+                round(6, options_frame)
+                pad(4, 4, 4, 4, options_frame)
+                make("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, options_frame)
+
+                local element = { Value = nil }
+                local option_buttons = {}
+                local function paint()
+                    field.Text = tostring(element.Value or "")
+                    for option, ob in pairs(option_buttons) do
+                        ob.TextColor3 = option == element.Value and COLOR.accent or COLOR.text
+                    end
+                end
+                function element:Set(choice, silent)
+                    if type(choice) == "table" then
+                        choice = choice[1]
+                    end
+                    if option_buttons[choice] == nil then
+                        return
+                    end
+                    element.Value = choice
+                    paint()
+                    if not silent then
+                        run_callback(o.Callback, choice)
+                    end
+                end
+                for index, option in ipairs(o.Options or {}) do
+                    local ob = make("TextButton", {
+                        Size = UDim2.new(1, 0, 0, 26),
+                        BackgroundColor3 = COLOR.row,
+                        Font = Enum.Font.GothamMedium,
+                        TextSize = 11,
+                        TextColor3 = COLOR.text,
+                        Text = tostring(option),
+                        LayoutOrder = index,
+                    }, options_frame)
+                    round(5, ob)
+                    option_buttons[option] = ob
+                    ob.MouseButton1Click:Connect(function()
+                        options_frame.Visible = false
+                        element:Set(option)
+                    end)
+                end
+                field.MouseButton1Click:Connect(function()
+                    options_frame.Visible = not options_frame.Visible
+                end)
+
+                local initial = o.CurrentOption
+                if type(initial) == "table" then
+                    initial = initial[1]
+                end
+                element.Value = option_buttons[initial] and initial or nil
+                paint()
+                return element
+            end
+
+            function Tab:CreateLabel(text)
+                local row = make("Frame", {
+                    Size = UDim2.new(1, -4, 0, 28),
+                    AutomaticSize = Enum.AutomaticSize.Y,
+                    BackgroundColor3 = COLOR.card,
+                    BorderSizePixel = 0,
+                    LayoutOrder = next_order(),
+                }, page)
+                round(6, row)
+                pad(7, 7, 10, 10, row)
+                local lbl = make("TextLabel", {
+                    Size = UDim2.new(1, 0, 0, 0),
+                    AutomaticSize = Enum.AutomaticSize.Y,
+                    BackgroundTransparency = 1,
+                    Font = Enum.Font.Gotham,
+                    TextSize = 11,
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                    TextYAlignment = Enum.TextYAlignment.Top,
+                    TextWrapped = true,
+                    TextColor3 = COLOR.dim,
+                    Text = tostring(text),
+                }, row)
+                local element = {}
+                function element:Set(new_text)
+                    lbl.Text = tostring(new_text)
+                end
+                return element
+            end
+
+            function Tab:CreateButton(o)
+                local btn = make("TextButton", {
+                    Size = UDim2.new(1, -4, 0, 32),
+                    BackgroundColor3 = COLOR.row,
+                    Font = Enum.Font.GothamBold,
+                    TextSize = 11,
+                    TextColor3 = COLOR.text,
+                    Text = tostring(o.Name),
+                    LayoutOrder = next_order(),
+                }, page)
+                round(6, btn)
+                btn.MouseButton1Click:Connect(function()
+                    run_callback(o.Callback)
+                end)
+                return btn
+            end
+
+            return Tab
+        end
+
+        -- side button on the right edge, a quick toggle that lives outside the window (visible while the window is minimized)
+        function Window:CreateLockButton(o)
+            o = o or {}
+            local btn = make("TextButton", {
+                Size = UDim2.fromOffset(88, 32),
+                Position = UDim2.new(1, -102, 0.5, -16),
+                BackgroundColor3 = COLOR.bar,
+                Font = Enum.Font.GothamBold,
+                TextSize = 11,
+                TextColor3 = COLOR.text,
+                Text = "",
+            }, sg)
+            round(8, btn)
+            make("UIStroke", { Color = COLOR.window_stroke, Thickness = 1.4 }, btn)
+            local element = { Value = false }
+            local function paint()
+                btn.Text = (o.Name and (o.Name .. " ") or "") .. (element.Value and "ON" or "OFF")
+                btn.BackgroundColor3 = element.Value and COLOR.on or COLOR.bar
+            end
+            function element:Set(value, silent)
+                element.Value = value == true
+                paint()
+                if not silent then
+                    run_callback(o.Callback, element.Value)
+                end
+            end
+            btn.MouseButton1Click:Connect(function()
+                element:Set(not element.Value)
+            end)
+            paint()
+            return element
+        end
+
+        return Window
+    end
+
+    -- false hides the whole menu (window, pill, side button), true brings the window back
+    function Lib:SetVisibility(visible)
+        if not current then
+            return
+        end
+        current.sg.Enabled = visible == true
+        if visible then
+            current.set_open(true)
+        end
+    end
+
+    function Lib:Destroy()
+        local cur = current
+        current = nil
+        if not cur then
+            return
+        end
+        for _, c in ipairs(cur.conns) do
+            c:Disconnect()
+        end
+        if genv.RHD_SA_UI == cur.sg then
+            genv.RHD_SA_UI = nil
+        end
+        cur.sg:Destroy()
+    end
+
+    return Lib
 end
-local Rayfield = load_rayfield()
-if not Rayfield then
-    return
-end
+local UILib = create_ui_lib()
 
 -- ===== config =====
 local Cfg = {}
@@ -783,7 +1525,7 @@ end
 genv.RHD_SA_HANDLER = on_raycast
 
 -- ===== UI =====
--- Overlay pieces (FOV ring, target badge, chams, name tags) stay plain Instances under `gui`; the menu itself is Rayfield.
+-- Overlay pieces (FOV ring, target badge, chams, name tags) stay plain Instances under `gui`; the menu itself is the RHD UI (create_ui_lib).
 local function new(class, props, parent)
     local inst = Instance.new(class)
     for k, v in pairs(props) do
@@ -882,7 +1624,7 @@ do
     end
 end
 
--- Rayfield labels that show state driven by code (T/H phase, auto sprint health); filled in by build_menu
+-- menu labels that show state driven by code (T/H phase, auto sprint health); filled in by build_menu
 local th_label, sprint_label
 local ui_text = {}
 local function set_ui_text(key, element, text)
@@ -928,19 +1670,19 @@ end
 -- The game has its own editor for the mobile buttons (ReplicatedStorage.TouchLayout.OpenEditor: drag, resize, hide,
 -- SAVE -> ShopRequest "SetTouchLayout", stored in the player's TouchLayout attribute). The game only offers it from
 -- the lobby settings menu; this opens the same editor from our menu. Positions are the game's, not re-implemented here.
--- The editor modal sits under CoreGui, so the Rayfield window is hidden while it is open and brought back afterwards.
+-- The editor modal sits under CoreGui, so the menu is hidden while it is open and brought back afterwards.
 local TouchLayoutModule
 local hidden_for_editor = false
 local function set_menu_for_editor(editing)
     if editing then
         hidden_for_editor = true
         pcall(function()
-            Rayfield:SetVisibility(false)
+            UILib:SetVisibility(false)
         end)
     elseif hidden_for_editor then
         hidden_for_editor = false
         pcall(function()
-            Rayfield:SetVisibility(true)
+            UILib:SetVisibility(true)
         end)
     end
 end
@@ -1000,24 +1742,23 @@ else
     warn_msg("T/H: ReplicatedStorage.KillFeed not found on this build, kills cannot be counted")
 end
 
--- ===== Rayfield menu =====
--- Tabs: Aim / Legit / Visuals / Misc. Rayfield's own config saving is off, our JSON (GAME.ConfigFile) stays the only
--- source of saved settings. On a touch-only device Rayfield shows its own "SA" button while the window is hidden;
--- on keyboard the toggle key is K.
+-- ===== RHD UI menu =====
+-- Tabs: Aim / Legit / Visuals / Gun mods / Misc. Our JSON (GAME.ConfigFile) is the only source of saved settings.
+-- Keyboard: K hides or shows the window. Touch: the - button minimizes to the pill, tap the pill to bring it back.
+-- The button on the right edge is a quick toggle for the Aimbot and stays in sync with the Aimbot switch in the Aim tab.
+-- X unloads the whole script (hooks included), so there is never a running script without a menu.
 local request_unload = nil -- set to unload() once it exists
 
 local function build_menu()
-    local Window = Rayfield:CreateWindow({
+    local Window = UILib:CreateWindow({
         Name = "RHD Silent Aim",
-        LoadingTitle = "RHD Silent Aim",
-        LoadingSubtitle = "silent aim, aimbot, chams",
-        ShowText = "SA",
-        Theme = "Default",
+        PillText = "RHD SA",
         ToggleUIKeybind = "K",
-        DisableRayfieldPrompts = true,
-        DisableBuildWarnings = true,
-        ConfigurationSaving = { Enabled = false },
-        KeySystem = false,
+        OnClose = function()
+            if request_unload then
+                request_unload()
+            end
+        end,
     })
     local tab_aim = Window:CreateTab("Aim")
     local tab_legit = Window:CreateTab("Legit")
@@ -1085,9 +1826,22 @@ local function build_menu()
     end
 
     -- Aim
+    tab_aim:CreateProfile()
     tab_aim:CreateSection("Targeting")
     add_toggle(tab_aim, "Silent aim", "Enabled")
-    add_toggle(tab_aim, "Aimbot", "Aimbot")
+    local aim_toggle
+    local lock_button = Window:CreateLockButton({
+        Name = "AIM",
+        Callback = function(value)
+            if aim_toggle then
+                aim_toggle:Set(value)
+            end
+        end,
+    })
+    aim_toggle = add_toggle(tab_aim, "Aimbot", "Aimbot", function(value)
+        lock_button:Set(value, true)
+    end)
+    lock_button:Set(Cfg.Aimbot, true)
     tab_aim:CreateDropdown({
         Name = "Aim part",
         Options = table.clone(AIM_ORDER),
@@ -2529,7 +3283,7 @@ local function unload()
     table.clear(labels)
     gui:Destroy()
     pcall(function()
-        Rayfield:Destroy()
+        UILib:Destroy()
     end)
     genv.RHD_SA = nil
 end
@@ -2537,7 +3291,7 @@ genv.RHD_SA = { unload = unload, config = Cfg }
 request_unload = unload
 
 if not menu_ok then
-    warn_msg("Rayfield menu failed to build (" .. tostring(menu_err) .. "), unloading")
+    warn_msg("menu failed to build (" .. tostring(menu_err) .. "), unloading")
     unload()
     return
 end
@@ -2560,4 +3314,4 @@ connect(RunService.RenderStepped, function()
 end)
 
 refresh_ui()
-print("[RHD-SA] loaded. Rayfield menu: K on keyboard, the SA button on touch. Aimbot, auto sprint and all gun mods are OFF by default, enable them in the menu.")
+print("[RHD-SA] loaded. RHD UI: K on keyboard, the RHD SA pill on touch (minimize with -), AIM button on the right edge. Aimbot, auto sprint and all gun mods are OFF by default, enable them in the menu.")
